@@ -226,83 +226,14 @@ function convexHull(points: Point[]): Point[] {
   return lower.concat(upper);
 }
 
-function pointToSegmentDist(p: Point, a: Point, b: Point): number {
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  const lenSq = dx * dx + dy * dy;
-  if (lenSq < 1e-8) return Math.hypot(p.x - a.x, p.y - a.y);
-  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
-  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
-}
-
-function douglasPeuckerOpen(pts: Point[], eps: number): Point[] {
-  if (pts.length <= 2) return pts;
-  let maxD = -1;
-  let idx = 0;
-  const first = pts[0];
-  const last = pts[pts.length - 1];
-  for (let i = 1; i < pts.length - 1; i++) {
-    const d = pointToSegmentDist(pts[i], first, last);
-    if (d > maxD) {
-      maxD = d;
-      idx = i;
-    }
-  }
-  if (maxD > eps) {
-    const left = douglasPeuckerOpen(pts.slice(0, idx + 1), eps);
-    const right = douglasPeuckerOpen(pts.slice(idx), eps);
-    return left.slice(0, -1).concat(right);
-  }
-  return [first, last];
-}
-
-/** Reduce a convex hull polygon to 4 vertices */
+/** Reduce a convex hull polygon to 4 vertices using cyclic greedy area-loss removal */
 function hullToQuad(hull: Point[]): Quad | null {
   if (hull.length < 4) return null;
   if (hull.length === 4) {
     return orderQuad(hull);
   }
 
-  // First simplify with Douglas-Peucker across a range of epsilons
-  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-  for (const p of hull) {
-    if (p.x < minX) minX = p.x;
-    if (p.x > maxX) maxX = p.x;
-    if (p.y < minY) minY = p.y;
-    if (p.y > maxY) maxY = p.y;
-  }
-  const diag = Math.hypot(maxX - minX, maxY - minY);
-
-  // Split hull at farthest antipodal-like pair to run open DP cleanly
-  let splitIdx = 0;
-  let bestD = -1;
-  for (let i = 1; i < hull.length; i++) {
-    const d = Math.hypot(hull[i].x - hull[0].x, hull[i].y - hull[0].y);
-    if (d > bestD) {
-      bestD = d;
-      splitIdx = i;
-    }
-  }
-
-  const arc1 = hull.slice(0, splitIdx + 1);
-  const arc2 = hull.slice(splitIdx).concat([hull[0]]);
-
-  let bestPoly = hull;
-  for (let factor = 0.015; factor <= 0.16; factor += 0.01) {
-    const eps = diag * factor;
-    const s1 = douglasPeuckerOpen(arc1, eps);
-    const s2 = douglasPeuckerOpen(arc2, eps);
-    const combined = s1.slice(0, -1).concat(s2.slice(0, -1));
-    if (combined.length === 4) {
-      return orderQuad(combined);
-    }
-    if (combined.length >= 4 && combined.length < bestPoly.length) {
-      bestPoly = combined;
-    }
-  }
-
-  // Greedily remove the vertex causing the smallest triangle area loss until 4 remain
-  const poly = [...bestPoly];
+  const poly = [...hull];
   while (poly.length > 4) {
     let minArea = Infinity;
     let removeIdx = 0;
