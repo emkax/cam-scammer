@@ -1,2 +1,32 @@
 @import "tailwindcss";
 @import "./styles/print.css";
+
+@theme {
+  /* Warm paper background and terracotta accent; neutrals come from Tailwind's stone scale */
+  --color-paper: #f7f3ec;
+  --color-clay-50: #fbf1ea;
+  --color-clay-100: #f6dfd0;
+  --color-clay-200: #ecc0a4;
+  --color-clay-400: #d9845c;
+  --color-clay-500: #c9693f;
+  --color-clay-600: #b25632;
+  --color-clay-700: #924428;
+  --color-clay-800: #763823;
+
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue",
+    Arial, sans-serif;
+}
+
+@layer base {
+  html {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  input[type="range"] {
+    accent-color: var(--color-clay-600);
+  }
+
+  input[type="checkbox"] {
+    accent-color: var(--color-clay-600);
+  }
+}
