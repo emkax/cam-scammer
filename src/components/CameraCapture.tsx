@@ -1,24 +1,58 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Camera,
   CameraOff,
-  FileText,
+  ChevronRight,
   Flashlight,
+  FlashlightOff,
+  ImagePlus,
   RefreshCw,
-  ScanLine,
-  Sparkles,
-  Upload,
+  SwitchCamera,
 } from 'lucide-react';
 import { canvasToBlob, canvasToBuffer } from '../lib/imaging/canvasUtils';
 import { detectDocumentQuad } from '../lib/imaging/detectDocument';
 import { createSampleDocumentBlob } from '../lib/imaging/sampleDocument';
 import type { Quad } from '../lib/imaging/types';
+import { Button, IconButton, Spinner } from './ui';
 
 interface CameraCaptureProps {
   onCaptureBlob: (blob: Blob, sourceLabel: string) => void;
   onUploadFiles: (files: File[]) => void;
   existingPagesCount: number;
   onOpenPrintQueue: () => void;
+  busy?: boolean;
+}
+
+type ImageCaptureCtor = new (track: MediaStreamTrack) => {
+  takePhoto: () => Promise<Blob>;
+};
+
+/**
+ * Video streams are usually limited to ~2 MP. Where the browser supports it,
+ * ask the camera for a full-resolution still instead, which keeps small print
+ * legible. Returns null when unsupported, slow, or not actually sharper.
+ */
+async function takeFullResolutionPhoto(
+  track: MediaStreamTrack,
+  videoPixels: number
+): Promise<Blob | null> {
+  const Ctor = (window as unknown as { ImageCapture?: ImageCaptureCtor }).ImageCapture;
+  if (!Ctor || typeof createImageBitmap !== 'function') return null;
+  try {
+    const capture = new Ctor(track);
+    const photo = await Promise.race([
+      capture.takePhoto(),
+      new Promise<never>((_, reject) =>
+        window.setTimeout(() => reject(new Error('takePhoto timed out')), 4000)
+      ),
+    ]);
+    if (!photo || photo.size === 0) return null;
+    const bitmap = await createImageBitmap(photo);
+    const pixels = bitmap.width * bitmap.height;
+    bitmap.close();
+    return pixels > videoPixels * 1.2 ? photo : null;
+  } catch {
+    return null;
+  }
 }
 
 export const CameraCapture: React.FC<CameraCaptureProps> = ({
@@ -26,6 +60,7 @@ export const CameraCapture: React.FC<CameraCaptureProps> = ({
   onUploadFiles,
   existingPagesCount,
   onOpenPrintQueue,
+  busy = false,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -38,16 +73,15 @@ export const CameraCapture: React.FC<CameraCaptureProps> = ({
   const [cameraState, setCameraState] = useState<
     'starting' | 'ready' | 'unavailable' | 'denied'
   >('starting');
-  const [cameraError, setCameraError] = useState<string>('');
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
-  const [liveEdgeEnabled, setLiveEdgeEnabled] = useState(true);
   const [liveQuad, setLiveQuad] = useState<Quad | null>(null);
   const [videoDims, setVideoDims] = useState<{ w: number; h: number }>({
     w: 1280,
     h: 960,
   });
   const [isFlashing, setIsFlashing] = useState(false);
+  const [isCapturing, setIsCapturing] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [isGeneratingSample, setIsGeneratingSample] = useState(false);
 
@@ -64,8 +98,7 @@ export const CameraCapture: React.FC<CameraCaptureProps> = ({
     if (!navigator.mediaDevices?.enumerateDevices) return;
     try {
       const all = await navigator.mediaDevices.enumerateDevices();
-      const cams = all.filter((d) => d.kind === 'videoinput');
-      setDevices(cams);
+      setDevices(all.filter((d) => d.kind === 'videoinput'));
     } catch {
       // Ignore device enumeration errors
     }
@@ -75,15 +108,11 @@ export const CameraCapture: React.FC<CameraCaptureProps> = ({
     async (deviceId?: string) => {
       stopStream();
       setCameraState('starting');
-      setCameraError('');
       setLiveQuad(null);
       smoothedQuadRef.current = null;
 
       if (!navigator.mediaDevices?.getUserMedia) {
         setCameraState('unavailable');
-        setCameraError(
-          'Camera API is unavailable in this browser context. You can upload photos or test with the sample document below.'
-        );
         return;
       }
 
@@ -92,13 +121,13 @@ export const CameraCapture: React.FC<CameraCaptureProps> = ({
         video: deviceId
           ? {
               deviceId: { exact: deviceId },
-              width: { ideal: 2560 },
-              height: { ideal: 1920 },
+              width: { ideal: 3840 },
+              height: { ideal: 2880 },
             }
           : {
               facingMode: { ideal: 'environment' },
-              width: { ideal: 2560 },
-              height: { ideal: 1920 },
+              width: { ideal: 3840 },
+              height: { ideal: 2880 },
             },
       };
 
@@ -106,28 +135,17 @@ export const CameraCapture: React.FC<CameraCaptureProps> = ({
       try {
         stream = await navigator.mediaDevices.getUserMedia(preferredConstraints);
       } catch (err) {
-        // Fallback to generic camera request if ideal constraints fail
+        // Fall back to a generic camera request if the ideal constraints fail
         try {
-          stream = await navigator.mediaDevices.getUserMedia({
-            audio: false,
-            video: true,
-          });
+          stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
         } catch (fallbackErr) {
           const e = fallbackErr instanceof DOMException ? fallbackErr : err;
-          if (
+          setCameraState(
             e instanceof DOMException &&
-            (e.name === 'NotAllowedError' || e.name === 'PermissionDeniedError')
-          ) {
-            setCameraState('denied');
-            setCameraError(
-              'Camera permission was denied. Allow camera access in your browser address bar, or upload an image file instead.'
-            );
-          } else {
-            setCameraState('unavailable');
-            setCameraError(
-              'No active camera was found on this device. Upload photos or click "Try Sample Document" to test the full pipeline.'
-            );
-          }
+              (e.name === 'NotAllowedError' || e.name === 'PermissionDeniedError')
+              ? 'denied'
+              : 'unavailable'
+          );
           return;
         }
       }
@@ -175,9 +193,9 @@ export const CameraCapture: React.FC<CameraCaptureProps> = ({
     };
   }, [startCamera, stopStream]);
 
-  // Periodic live document outline detector (~350ms)
+  // Live page outline (~3 times per second)
   useEffect(() => {
-    if (cameraState !== 'ready' || !liveEdgeEnabled) {
+    if (cameraState !== 'ready') {
       setLiveQuad(null);
       smoothedQuadRef.current = null;
       return;
@@ -195,8 +213,7 @@ export const CameraCapture: React.FC<CameraCaptureProps> = ({
         setVideoDims({ w: vw, h: vh });
       }
 
-      const targetMax = 320;
-      const scale = Math.min(1, targetMax / Math.max(vw, vh));
+      const scale = Math.min(1, 360 / Math.max(vw, vh));
       const sw = Math.max(32, Math.round(vw * scale));
       const sh = Math.max(32, Math.round(vh * scale));
 
@@ -213,8 +230,7 @@ export const CameraCapture: React.FC<CameraCaptureProps> = ({
       if (!ctx) return;
 
       ctx.drawImage(video, 0, 0, sw, sh);
-      const buf = canvasToBuffer(canvas);
-      const result = detectDocumentQuad(buf);
+      const result = detectDocumentQuad(canvasToBuffer(canvas));
 
       if (!result.detected) {
         smoothedQuadRef.current = null;
@@ -222,48 +238,30 @@ export const CameraCapture: React.FC<CameraCaptureProps> = ({
         return;
       }
 
-      const inv = 1 / scale;
-      const rawQuad: Quad = [
-        { x: result.quad[0].x * inv, y: result.quad[0].y * inv },
-        { x: result.quad[1].x * inv, y: result.quad[1].y * inv },
-        { x: result.quad[2].x * inv, y: result.quad[2].y * inv },
-        { x: result.quad[3].x * inv, y: result.quad[3].y * inv },
-      ];
+      const sx = vw / sw;
+      const sy = vh / sh;
+      const rawQuad = result.quad.map((p) => ({
+        x: (p.x + 0.5) * sx - 0.5,
+        y: (p.y + 0.5) * sy - 0.5,
+      })) as Quad;
 
       const prev = smoothedQuadRef.current;
-      if (!prev) {
-        smoothedQuadRef.current = rawQuad;
-        setLiveQuad(rawQuad);
-      } else {
-        const alpha = 0.35;
-        const ema: Quad = [
-          {
-            x: prev[0].x * (1 - alpha) + rawQuad[0].x * alpha,
-            y: prev[0].y * (1 - alpha) + rawQuad[0].y * alpha,
-          },
-          {
-            x: prev[1].x * (1 - alpha) + rawQuad[1].x * alpha,
-            y: prev[1].y * (1 - alpha) + rawQuad[1].y * alpha,
-          },
-          {
-            x: prev[2].x * (1 - alpha) + rawQuad[2].x * alpha,
-            y: prev[2].y * (1 - alpha) + rawQuad[2].y * alpha,
-          },
-          {
-            x: prev[3].x * (1 - alpha) + rawQuad[3].x * alpha,
-            y: prev[3].y * (1 - alpha) + rawQuad[3].y * alpha,
-          },
-        ];
-        smoothedQuadRef.current = ema;
-        setLiveQuad(ema);
-      }
-    }, 350);
+      const alpha = 0.4;
+      const next = prev
+        ? (prev.map((p, i) => ({
+            x: p.x * (1 - alpha) + rawQuad[i].x * alpha,
+            y: p.y * (1 - alpha) + rawQuad[i].y * alpha,
+          })) as Quad)
+        : rawQuad;
+      smoothedQuadRef.current = next;
+      setLiveQuad(next);
+    }, 320);
 
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [cameraState, liveEdgeEnabled, videoDims.h, videoDims.w]);
+  }, [cameraState, videoDims.h, videoDims.w]);
 
   const handleToggleTorch = async () => {
     const track = streamRef.current?.getVideoTracks()[0];
@@ -281,23 +279,33 @@ export const CameraCapture: React.FC<CameraCaptureProps> = ({
 
   const handleCapture = useCallback(async () => {
     const video = videoRef.current;
-    if (!video || cameraState !== 'ready' || video.videoWidth === 0) return;
+    if (!video || cameraState !== 'ready' || video.videoWidth === 0 || isCapturing) return;
 
+    setIsCapturing(true);
     setIsFlashing(true);
-    window.setTimeout(() => setIsFlashing(false), 180);
+    window.setTimeout(() => setIsFlashing(false), 160);
 
-    const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    try {
+      // Grab the current frame first so the shot matches what the user framed
+      const canvas = document.createElement('canvas');
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const frameBlob = await canvasToBlob(canvas, 'image/jpeg', 0.95);
 
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const blob = await canvasToBlob(canvas, 'image/jpeg', 0.94);
-    onCaptureBlob(blob, 'Camera Capture');
-  }, [cameraState, onCaptureBlob]);
+      const track = streamRef.current?.getVideoTracks()[0];
+      const still = track
+        ? await takeFullResolutionPhoto(track, canvas.width * canvas.height)
+        : null;
+      onCaptureBlob(still ?? frameBlob, 'Photo');
+    } finally {
+      setIsCapturing(false);
+    }
+  }, [cameraState, isCapturing, onCaptureBlob]);
 
-  // Spacebar capture shortcut when camera is ready
+  // Space bar takes a photo when the camera is live
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Space' && cameraState === 'ready') {
@@ -317,7 +325,7 @@ export const CameraCapture: React.FC<CameraCaptureProps> = ({
     setIsGeneratingSample(true);
     try {
       const blob = await createSampleDocumentBlob();
-      onCaptureBlob(blob, 'Sample Invoice');
+      onCaptureBlob(blob, 'Sample page');
     } finally {
       setIsGeneratingSample(false);
     }
@@ -326,9 +334,7 @@ export const CameraCapture: React.FC<CameraCaptureProps> = ({
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDragging(false);
-    const files = Array.from(e.dataTransfer.files).filter((f) =>
-      f.type.startsWith('image/')
-    );
+    const files = Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith('image/'));
     if (files.length > 0) {
       onUploadFiles(files);
     }
@@ -351,75 +357,30 @@ export const CameraCapture: React.FC<CameraCaptureProps> = ({
     }
   };
 
+  const ready = cameraState === 'ready';
+  const working = busy || isCapturing;
+  const strokeW = Math.max(3, videoDims.w * 0.004);
+
   return (
-    <div className="flex flex-col gap-5">
-      {/* Top toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/70 px-4 py-3">
-        <div>
-          <h2 className="text-base font-semibold text-white">
-            Capture or Import Document
-          </h2>
-          <p className="text-xs text-slate-400">
-            Point your camera flat over a document, or upload photos for perspective correction & print enhancement.
-          </p>
-        </div>
+    <div className="mx-auto flex max-w-3xl flex-col gap-5">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/*"
+        multiple
+        onChange={handleFileChange}
+        className="hidden"
+      />
 
-        <div className="flex flex-wrap items-center gap-2">
-          {devices.length > 1 && (
-            <button
-              type="button"
-              onClick={handleCycleCamera}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 transition"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              Switch Camera ({devices.length})
-            </button>
-          )}
-
-          {torchSupported && (
-            <button
-              type="button"
-              onClick={handleToggleTorch}
-              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium transition ${
-                torchOn
-                  ? 'border-amber-400/60 bg-amber-500/20 text-amber-200'
-                  : 'border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'
-              }`}
-            >
-              <Flashlight className="h-3.5 w-3.5" />
-              {torchOn ? 'Flash On' : 'Flash'}
-            </button>
-          )}
-
-          {cameraState === 'ready' && (
-            <button
-              type="button"
-              onClick={() => setLiveEdgeEnabled((v) => !v)}
-              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium transition ${
-                liveEdgeEnabled
-                  ? 'border-sky-500/60 bg-sky-500/15 text-sky-300'
-                  : 'border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700'
-              }`}
-            >
-              <ScanLine className="h-3.5 w-3.5" />
-              Auto-Edge {liveEdgeEnabled ? 'On' : 'Off'}
-            </button>
-          )}
-
-          {existingPagesCount > 0 && (
-            <button
-              type="button"
-              onClick={onOpenPrintQueue}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 transition"
-            >
-              <FileText className="h-3.5 w-3.5" />
-              Print Queue ({existingPagesCount})
-            </button>
-          )}
-        </div>
+      <div>
+        <h2 className="text-xl font-semibold text-stone-900">Scan a page</h2>
+        <p className="mt-1 text-sm text-stone-500">
+          Lay the page on a darker surface, hold your phone flat above it, and keep all four
+          corners in view.
+        </p>
       </div>
 
-      {/* Camera / Dropzone Viewport */}
+      {/* Camera viewport (also a drop target for photos) */}
       <div
         onDragOver={(e) => {
           e.preventDefault();
@@ -427,11 +388,9 @@ export const CameraCapture: React.FC<CameraCaptureProps> = ({
         }}
         onDragLeave={() => setIsDragging(false)}
         onDrop={handleDrop}
-        className={`relative overflow-hidden rounded-3xl border-2 transition ${
-          isDragging
-            ? 'border-sky-400 bg-sky-950/30'
-            : 'border-slate-800 bg-slate-950'
-        } min-h-[420px] sm:min-h-[500px] flex items-center justify-center`}
+        className={`relative flex min-h-[340px] items-center justify-center overflow-hidden rounded-3xl shadow-sm transition ${
+          ready ? 'bg-stone-900' : 'border border-dashed border-stone-300 bg-white'
+        } ${isDragging ? 'ring-4 ring-clay-200' : ''}`}
       >
         <video
           ref={videoRef}
@@ -443,157 +402,162 @@ export const CameraCapture: React.FC<CameraCaptureProps> = ({
               setVideoDims({ w: v.videoWidth, h: v.videoHeight });
             }
           }}
-          className={`h-full max-h-[62vh] w-full object-contain ${
-            cameraState === 'ready' ? 'block' : 'hidden'
-          }`}
+          className={`max-h-[64vh] w-full object-contain ${ready ? 'block' : 'hidden'}`}
         />
 
-        {/* Framing corner guides + Live Edge Quad SVG */}
-        {cameraState === 'ready' && (
+        {ready && liveQuad && (
           <svg
             viewBox={`0 0 ${videoDims.w} ${videoDims.h}`}
             preserveAspectRatio="xMidYMid meet"
             className="pointer-events-none absolute inset-0 h-full w-full"
+            aria-hidden="true"
           >
-            {/* Subtle framing reticle */}
-            <rect
-              x={videoDims.w * 0.08}
-              y={videoDims.h * 0.08}
-              width={videoDims.w * 0.84}
-              height={videoDims.h * 0.84}
-              fill="none"
-              stroke="rgba(255,255,255,0.18)"
-              strokeWidth={Math.max(2, videoDims.w * 0.002)}
-              strokeDasharray="16 14"
-              rx={16}
+            <polygon
+              points={liveQuad.map((p) => `${p.x},${p.y}`).join(' ')}
+              fill="rgba(217, 132, 92, 0.18)"
+              stroke="#e9a27f"
+              strokeWidth={strokeW}
+              strokeLinejoin="round"
             />
-
-            {liveQuad && (
-              <polygon
-                points={liveQuad.map((p) => `${p.x},${p.y}`).join(' ')}
-                fill="rgba(56, 189, 248, 0.16)"
-                stroke="#38bdf8"
-                strokeWidth={Math.max(4, videoDims.w * 0.005)}
-                strokeLinejoin="round"
-              />
-            )}
           </svg>
         )}
 
-        {/* Shutter Flash */}
-        {isFlashing && (
-          <div className="pointer-events-none absolute inset-0 bg-white/80 transition-opacity" />
-        )}
+        {isFlashing && <div className="pointer-events-none absolute inset-0 bg-white/80" />}
 
-        {/* Starting / Unavailable / Denied State */}
-        {cameraState !== 'ready' && (
-          <div className="mx-auto max-w-md px-6 py-12 text-center space-y-4">
-            <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl border border-slate-800 bg-slate-900 text-slate-300">
-              {cameraState === 'starting' ? (
-                <Camera className="h-8 w-8 animate-pulse text-sky-400" />
-              ) : (
-                <CameraOff className="h-8 w-8 text-slate-400" />
+        {ready && (
+          <>
+            <div
+              role="status"
+              className="pointer-events-none absolute left-1/2 top-4 -translate-x-1/2 rounded-full bg-black/50 px-3.5 py-1.5 text-sm text-white backdrop-blur"
+            >
+              {liveQuad ? 'Page found. Hold still and take the photo' : 'Looking for the page…'}
+            </div>
+            <div className="absolute right-3 top-3 flex flex-col gap-2">
+              {devices.length > 1 && (
+                <IconButton tone="dark" label="Switch camera" onClick={handleCycleCamera}>
+                  <SwitchCamera className="h-4 w-4" />
+                </IconButton>
+              )}
+              {torchSupported && (
+                <IconButton
+                  tone="dark"
+                  label={torchOn ? 'Turn light off' : 'Turn light on'}
+                  onClick={() => void handleToggleTorch()}
+                  className={torchOn ? '!bg-amber-400 !text-stone-900' : ''}
+                >
+                  {torchOn ? (
+                    <Flashlight className="h-4 w-4" />
+                  ) : (
+                    <FlashlightOff className="h-4 w-4" />
+                  )}
+                </IconButton>
               )}
             </div>
-            <div className="space-y-1.5">
-              <h3 className="text-lg font-semibold text-white">
-                {cameraState === 'starting'
-                  ? 'Starting Camera…'
-                  : cameraState === 'denied'
-                    ? 'Camera Access Blocked'
-                    : 'No Live Camera Detected'}
-              </h3>
-              <p className="text-sm text-slate-400 leading-relaxed">
-                {cameraError ||
-                  'Waiting for camera stream. You can also drag & drop a photo here.'}
-              </p>
-            </div>
+          </>
+        )}
 
-            {cameraState !== 'starting' && (
-              <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
-                <button
-                  type="button"
-                  onClick={() => void startCamera(selectedDeviceId || undefined)}
-                  className="inline-flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-800 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-700 transition"
-                >
-                  <RefreshCw className="h-4 w-4" />
-                  Retry Camera
-                </button>
-              </div>
-            )}
+        {cameraState === 'starting' && (
+          <div className="flex flex-col items-center gap-3 px-6 py-12 text-stone-500">
+            <Spinner className="h-6 w-6 text-clay-500" />
+            <p className="text-sm">Starting the camera…</p>
           </div>
         )}
 
-        {/* Live Detection Badge */}
-        {cameraState === 'ready' && (
-          <div className="pointer-events-none absolute top-4 left-4 flex items-center gap-2 rounded-full border border-white/15 bg-slate-950/75 px-3 py-1.5 text-xs font-medium text-slate-200 backdrop-blur">
-            <span
-              className={`h-2 w-2 rounded-full ${
-                liveQuad ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
-              }`}
-            />
-            {liveQuad
-              ? 'Document locked — press Capture'
-              : 'Align document inside frame'}
+        {(cameraState === 'denied' || cameraState === 'unavailable') && (
+          <div className="mx-auto max-w-sm px-6 py-12 text-center">
+            <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-stone-100 text-stone-500">
+              <CameraOff className="h-6 w-6" />
+            </div>
+            <h3 className="text-base font-semibold text-stone-900">
+              {cameraState === 'denied' ? 'Camera access is blocked' : 'No camera available'}
+            </h3>
+            <p className="mt-1.5 text-sm leading-relaxed text-stone-500">
+              {cameraState === 'denied'
+                ? 'Allow camera access from the icon in your address bar, or add photos you already took.'
+                : 'You can still add photos of your pages, or drop them here.'}
+            </p>
+            <div className="mt-5 flex flex-wrap justify-center gap-2">
+              <Button variant="primary" onClick={() => fileInputRef.current?.click()}>
+                <ImagePlus className="h-4 w-4" />
+                Add photos
+              </Button>
+              <Button
+                variant="secondary"
+                onClick={() => void startCamera(selectedDeviceId || undefined)}
+              >
+                <RefreshCw className="h-4 w-4" />
+                Try again
+              </Button>
+            </div>
           </div>
         )}
 
         {isDragging && (
-          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-sky-950/75 backdrop-blur-sm">
-            <div className="rounded-2xl border border-sky-400/50 bg-slate-900/90 px-6 py-4 text-center">
-              <Upload className="mx-auto mb-2 h-7 w-7 text-sky-400" />
-              <p className="text-sm font-semibold text-white">
-                Drop document photo(s) to scan
-              </p>
-            </div>
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-paper/90">
+            <p className="text-base font-medium text-stone-800">Drop photos to add them</p>
+          </div>
+        )}
+
+        {busy && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-stone-900/60 text-white backdrop-blur-sm">
+            <Spinner className="h-6 w-6" />
+            <p className="text-sm">Finding the page edges…</p>
           </div>
         )}
       </div>
 
-      {/* Bottom Action Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-800 bg-slate-900/80 px-5 py-4">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/*"
-            multiple
-            onChange={handleFileChange}
-            className="hidden"
-          />
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-800 px-4 py-2.5 text-sm font-medium text-slate-100 hover:bg-slate-700 transition"
-          >
-            <Upload className="h-4 w-4 text-sky-400" />
-            Upload Photo(s)
-          </button>
-
-          <button
-            type="button"
-            disabled={isGeneratingSample}
+      {/* Controls */}
+      <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-3">
+        <div className="flex flex-wrap items-center gap-1">
+          <Button variant="ghost" size="sm" onClick={() => fileInputRef.current?.click()}>
+            <ImagePlus className="h-4 w-4" />
+            Add photos
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={isGeneratingSample || working}
             onClick={() => void handleTrySample()}
-            className="inline-flex items-center gap-2 rounded-xl border border-indigo-500/40 bg-indigo-500/15 px-4 py-2.5 text-sm font-medium text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-50 transition"
+            className="hidden sm:inline-flex"
           >
-            <Sparkles className="h-4 w-4 text-indigo-300" />
-            {isGeneratingSample ? 'Creating Sample…' : 'Try Sample Document'}
-          </button>
+            {isGeneratingSample ? 'Making sample…' : 'Try a sample'}
+          </Button>
         </div>
 
         <button
           type="button"
-          disabled={cameraState !== 'ready'}
+          disabled={!ready || working}
           onClick={() => void handleCapture()}
-          className="inline-flex items-center gap-2.5 rounded-2xl bg-sky-500 px-6 py-3 text-sm font-semibold text-slate-950 shadow-lg shadow-sky-500/25 hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40 transition"
+          aria-label="Take photo"
+          title="Take photo (Space)"
+          className="group flex h-[72px] w-[72px] items-center justify-center rounded-full bg-white shadow-md ring-1 ring-stone-200 transition hover:shadow-lg focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-clay-200 disabled:cursor-not-allowed disabled:opacity-40"
         >
-          <Camera className="h-5 w-5" />
-          Capture Document
-          <kbd className="hidden sm:inline-block rounded bg-sky-600/40 px-1.5 py-0.5 text-[11px] font-mono text-slate-950">
-            Space
-          </kbd>
+          <span className="flex h-14 w-14 items-center justify-center rounded-full bg-clay-600 text-white transition group-hover:bg-clay-700 group-active:scale-95">
+            {working && <Spinner className="h-5 w-5" />}
+          </span>
         </button>
+
+        <div className="flex justify-end">
+          {existingPagesCount > 0 && (
+            <Button variant="secondary" size="sm" onClick={onOpenPrintQueue}>
+              {existingPagesCount} {existingPagesCount === 1 ? 'page' : 'pages'}
+              <ChevronRight className="h-4 w-4" />
+            </Button>
+          )}
+        </div>
       </div>
+
+      <p className="text-center text-xs text-stone-400 sm:hidden">
+        No document handy?{' '}
+        <button
+          type="button"
+          className="underline underline-offset-2"
+          disabled={isGeneratingSample || working}
+          onClick={() => void handleTrySample()}
+        >
+          Try a sample
+        </button>
+      </p>
     </div>
   );
 };
