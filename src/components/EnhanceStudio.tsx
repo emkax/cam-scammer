@@ -1,22 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
-import {
-  ArrowLeft,
-  Check,
-  Columns2,
-  RotateCcw,
-  SlidersHorizontal,
-  Sparkles,
-} from 'lucide-react';
-import {
-  blobToPixelBuffer,
-  pixelBufferToBlob,
-} from '../lib/imaging/canvasUtils';
+import { ArrowLeft, Check, ChevronDown, Eye, RotateCcw } from 'lucide-react';
+import { downscaleBuffer, pixelBufferToBlob } from '../lib/imaging/canvasUtils';
 import { enhanceDocument } from '../lib/imaging/enhance';
-import {
-  deskewBuffer,
-  rotateBuffer90,
-  warpPerspective,
-} from '../lib/imaging/perspective';
+import { deskewBuffer } from '../lib/imaging/perspective';
+import { warpPage } from '../lib/imaging/renderPage';
 import {
   DEFAULT_ENHANCEMENT_OPTIONS,
   type CropAspect,
@@ -26,6 +13,7 @@ import {
   type Quad,
   type RotationAngle,
 } from '../lib/imaging/types';
+import { Button, Spinner } from './ui';
 
 interface EnhanceStudioProps {
   originalBlob: Blob;
@@ -34,6 +22,7 @@ interface EnhanceStudioProps {
   cropAspect: CropAspect;
   initialDeskew: number;
   initialEnhancement: EnhancementOptions;
+  isEditing: boolean;
   onBackToCrop: () => void;
   onSavePage: (result: {
     deskewAngle: number;
@@ -44,37 +33,41 @@ interface EnhanceStudioProps {
   }) => void;
 }
 
-const FILTER_CARDS: {
-  id: FilterMode;
-  title: string;
-  desc: string;
-  badge: string;
-}[] = [
-  {
-    id: 'print-clean',
-    title: 'Print Clean',
-    desc: 'Strips shadows, whitens paper, preserves stamps & color',
-    badge: 'Recommended',
-  },
-  {
-    id: 'crisp-bw',
-    title: 'Crisp B&W',
-    desc: 'Laser-grade adaptive black ink on pure white paper',
-    badge: 'Text & Forms',
-  },
-  {
-    id: 'grayscale-print',
-    title: 'Grayscale Print',
-    desc: 'Balanced monochrome tones with clean white background',
-    badge: 'Eco Ink',
-  },
-  {
-    id: 'original',
-    title: 'Original',
-    desc: 'Perspective-corrected raw capture with natural tones',
-    badge: 'Raw',
-  },
+const LOOKS: { id: FilterMode; title: string; desc: string }[] = [
+  { id: 'print-clean', title: 'Clean', desc: 'White paper, sharp text, colour kept' },
+  { id: 'crisp-bw', title: 'Black & white', desc: 'Best for text and forms' },
+  { id: 'grayscale-print', title: 'Grayscale', desc: 'No colour ink needed' },
+  { id: 'original', title: 'Original', desc: 'Straightened photo only' },
 ];
+
+/** Preview resolution; the final print is re-rendered from the original photo. */
+const PREVIEW_MAX_DIMENSION = 1200;
+
+const Slider: React.FC<{
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step?: number;
+  display?: string;
+  onChange: (v: number) => void;
+}> = ({ label, value, min, max, step = 1, display, onChange }) => (
+  <label className="block">
+    <span className="mb-1 flex items-center justify-between text-sm">
+      <span className="text-stone-700">{label}</span>
+      <span className="tabular-nums text-stone-400">{display ?? value}</span>
+    </span>
+    <input
+      type="range"
+      min={min}
+      max={max}
+      step={step}
+      value={value}
+      onChange={(e) => onChange(Number(e.target.value))}
+      className="w-full"
+    />
+  </label>
+);
 
 export const EnhanceStudio: React.FC<EnhanceStudioProps> = ({
   originalBlob,
@@ -83,83 +76,92 @@ export const EnhanceStudio: React.FC<EnhanceStudioProps> = ({
   cropAspect,
   initialDeskew,
   initialEnhancement,
+  isEditing,
   onBackToCrop,
   onSavePage,
 }) => {
   const warpedBaseRef = useRef<PixelBuffer | null>(null);
   const latestBlobRef = useRef<Blob | null>(null);
-  const latestDimsRef = useRef<{ width: number; height: number }>({
-    width: 1,
-    height: 1,
-  });
+  const latestDimsRef = useRef<{ width: number; height: number }>({ width: 1, height: 1 });
 
   const [options, setOptions] = useState<EnhancementOptions>(initialEnhancement);
   const [deskewAngle, setDeskewAngle] = useState<number>(initialDeskew);
   const [beforeUrl, setBeforeUrl] = useState<string>('');
   const [afterUrl, setAfterUrl] = useState<string>('');
-  const [compareMode, setCompareMode] = useState(false);
-  const [splitPct, setSplitPct] = useState(50);
+  const [thumbUrls, setThumbUrls] = useState<Partial<Record<FilterMode, string>>>({});
+  const [showOriginal, setShowOriginal] = useState(false);
+  const [showFineTune, setShowFineTune] = useState(false);
   const [isWarping, setIsWarping] = useState(true);
   const [isEnhancing, setIsEnhancing] = useState(false);
-  const [isSaving, setIsSaving] = useState(false);
+  const [warpError, setWarpError] = useState(false);
 
-  // Step 1: Perform perspective warp once at preview resolution (1200px)
+  // Step 1: flatten the page once at preview resolution, plus small previews of each look
   useEffect(() => {
     let active = true;
-    let prevBeforeUrl = '';
+    const created: string[] = [];
     setIsWarping(true);
+    setWarpError(false);
 
-    blobToPixelBuffer(originalBlob, 2400)
-      .then(async (raw) => {
+    warpPage(originalBlob, { quad, rotation, cropAspect }, PREVIEW_MAX_DIMENSION)
+      .then(async (warped) => {
         if (!active) return;
-        const rotated = rotateBuffer90(raw, rotation);
-        const warped = warpPerspective(rotated, quad, {
-          aspect: cropAspect,
-          maxDimension: 1200,
-        });
         warpedBaseRef.current = warped;
         const beforeBlob = await pixelBufferToBlob(warped, 'image/jpeg', 0.9);
         if (!active) return;
-        prevBeforeUrl = URL.createObjectURL(beforeBlob);
-        setBeforeUrl(prevBeforeUrl);
+        const before = URL.createObjectURL(beforeBlob);
+        created.push(before);
+        setBeforeUrl(before);
         setIsWarping(false);
+
+        const { buffer: small } = downscaleBuffer(warped, 260);
+        const thumbs: Partial<Record<FilterMode, string>> = {};
+        for (const look of LOOKS) {
+          const out = enhanceDocument(small, { ...DEFAULT_ENHANCEMENT_OPTIONS, filter: look.id });
+          const blob = await pixelBufferToBlob(out, 'image/jpeg', 0.85);
+          if (!active) return;
+          const url = URL.createObjectURL(blob);
+          created.push(url);
+          thumbs[look.id] = url;
+        }
+        setThumbUrls(thumbs);
       })
       .catch(() => {
-        if (active) setIsWarping(false);
+        if (active) {
+          setIsWarping(false);
+          setWarpError(true);
+        }
       });
 
     return () => {
       active = false;
-      if (prevBeforeUrl) URL.revokeObjectURL(prevBeforeUrl);
+      created.forEach((u) => URL.revokeObjectURL(u));
     };
   }, [cropAspect, originalBlob, quad, rotation]);
 
-  // Step 2: Re-run enhancement + deskew whenever options change
+  // Step 2: re-run cleanup and straightening whenever the settings change
   useEffect(() => {
     if (isWarping || !warpedBaseRef.current) return;
     let active = true;
-    let createdUrl = '';
     setIsEnhancing(true);
 
     const timer = window.setTimeout(async () => {
       const base = warpedBaseRef.current;
       if (!base || !active) return;
 
-      const deskewed =
-        Math.abs(deskewAngle) >= 0.05 ? deskewBuffer(base, deskewAngle) : base;
+      const deskewed = Math.abs(deskewAngle) >= 0.05 ? deskewBuffer(base, deskewAngle) : base;
       const enhanced = enhanceDocument(deskewed, options);
       const blob = await pixelBufferToBlob(enhanced, 'image/png');
       if (!active) return;
 
       latestBlobRef.current = blob;
       latestDimsRef.current = { width: enhanced.width, height: enhanced.height };
-      createdUrl = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(blob);
       setAfterUrl((old) => {
         if (old) URL.revokeObjectURL(old);
-        return createdUrl;
+        return url;
       });
       setIsEnhancing(false);
-    }, 55);
+    }, 60);
 
     return () => {
       active = false;
@@ -167,30 +169,22 @@ export const EnhanceStudio: React.FC<EnhanceStudioProps> = ({
     };
   }, [deskewAngle, isWarping, options]);
 
-  // Cleanup afterUrl on unmount
-  useEffect(() => {
-    return () => {
-      setAfterUrl((old) => {
-        if (old) URL.revokeObjectURL(old);
-        return '';
-      });
-    };
+  // Release the last preview on unmount
+  const afterUrlRef = useRef('');
+  afterUrlRef.current = afterUrl;
+  useEffect(() => () => {
+    if (afterUrlRef.current) URL.revokeObjectURL(afterUrlRef.current);
   }, []);
 
-  const handleSave = async () => {
+  const handleSave = () => {
     if (!latestBlobRef.current) return;
-    setIsSaving(true);
-    try {
-      onSavePage({
-        deskewAngle,
-        enhancement: options,
-        previewBlob: latestBlobRef.current,
-        width: latestDimsRef.current.width,
-        height: latestDimsRef.current.height,
-      });
-    } finally {
-      setIsSaving(false);
-    }
+    onSavePage({
+      deskewAngle,
+      enhancement: options,
+      previewBlob: latestBlobRef.current,
+      width: latestDimsRef.current.width,
+      height: latestDimsRef.current.height,
+    });
   };
 
   const handleReset = () => {
@@ -198,275 +192,209 @@ export const EnhanceStudio: React.FC<EnhanceStudioProps> = ({
     setDeskewAngle(0);
   };
 
-  return (
-    <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-      {/* Left/Center Preview Stage */}
-      <div className="lg:col-span-8 flex flex-col gap-3">
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-800 bg-slate-900/75 px-4 py-3">
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={onBackToCrop}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 transition"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" />
-              Re-Crop
-            </button>
-            <div>
-              <h2 className="text-base font-semibold text-white">
-                Print Quality Studio
-              </h2>
-              <p className="text-xs text-slate-400">
-                {isWarping
-                  ? 'Rectifying perspective…'
-                  : isEnhancing
-                    ? 'Applying shadow removal & sharpening…'
-                    : 'Clean, structured, print-ready document preview'}
-              </p>
-            </div>
-          </div>
+  const set = <K extends keyof EnhancementOptions>(key: K, value: EnhancementOptions[K]) =>
+    setOptions((o) => ({ ...o, [key]: value }));
 
-          <button
-            type="button"
-            disabled={!beforeUrl || !afterUrl}
-            onClick={() => setCompareMode((v) => !v)}
-            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium transition ${
-              compareMode
-                ? 'border-sky-500/60 bg-sky-500/15 text-sky-300'
-                : 'border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'
-            }`}
-          >
-            <Columns2 className="h-3.5 w-3.5" />
-            {compareMode ? 'Exit Compare' : 'Before / After'}
-          </button>
+  const shownUrl = showOriginal && beforeUrl ? beforeUrl : afterUrl;
+  const ready = !isWarping && Boolean(afterUrl);
+  const isOriginal = options.filter === 'original';
+
+  return (
+    <div className="mx-auto grid max-w-6xl grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">
+      {/* Preview */}
+      <div className="flex flex-col gap-3">
+        <div>
+          <h2 className="text-xl font-semibold text-stone-900">Choose a look</h2>
+          <p className="mt-1 text-sm text-stone-500">
+            {isWarping
+              ? 'Straightening the page…'
+              : isEnhancing
+                ? 'Updating preview…'
+                : 'This is how the page will print.'}
+          </p>
         </div>
 
-        {/* Document Preview Surface */}
-        <div className="relative flex min-h-[440px] h-[64vh] items-center justify-center overflow-hidden rounded-3xl border border-slate-800 bg-slate-950 p-4">
-          {isWarping || !afterUrl ? (
-            <div className="flex flex-col items-center gap-2 text-sm text-slate-400">
-              <Sparkles className="h-6 w-6 animate-spin text-sky-400" />
-              <span>Processing print enhancement…</span>
-            </div>
-          ) : compareMode && beforeUrl ? (
-            <div className="relative flex h-full w-full items-center justify-center select-none">
-              <div className="relative max-h-full max-w-full overflow-hidden rounded-md shadow-2xl">
-                <img
-                  src={afterUrl}
-                  alt="Enhanced print-ready result"
-                  className="block max-h-[58vh] w-auto object-contain"
-                />
-                <div
-                  className="absolute inset-y-0 left-0 overflow-hidden"
-                  style={{ width: `${splitPct}%` }}
-                >
-                  <img
-                    src={beforeUrl}
-                    alt="Raw warped capture"
-                    className="block h-full max-h-[58vh] w-auto max-w-none object-contain"
-                  />
-                </div>
-                {/* Divider line */}
-                <div
-                  className="pointer-events-none absolute inset-y-0 w-0.5 bg-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.9)]"
-                  style={{ left: `${splitPct}%` }}
-                />
-                <span className="pointer-events-none absolute top-3 left-3 rounded-md bg-slate-950/80 px-2 py-1 text-[11px] font-medium text-slate-200">
-                  Raw Warped
-                </span>
-                <span className="pointer-events-none absolute top-3 right-3 rounded-md bg-sky-500/90 px-2 py-1 text-[11px] font-semibold text-slate-950">
-                  Print Output
-                </span>
-              </div>
-
-              <input
-                type="range"
-                min={0}
-                max={100}
-                value={splitPct}
-                aria-label="Before and after split position"
-                onChange={(e) => setSplitPct(Number(e.target.value))}
-                className="absolute bottom-3 left-1/2 w-64 -translate-x-1/2 accent-sky-400"
-              />
+        <div className="relative flex h-[62vh] min-h-[380px] items-center justify-center overflow-hidden rounded-3xl bg-stone-200/70 p-4 sm:p-6">
+          {warpError ? (
+            <p className="max-w-xs text-center text-sm text-stone-600">
+              This crop couldn't be processed. Go back and adjust the corners.
+            </p>
+          ) : !ready ? (
+            <div className="flex flex-col items-center gap-3 text-sm text-stone-500">
+              <Spinner className="h-6 w-6 text-clay-500" />
+              Preparing preview…
             </div>
           ) : (
-            <img
-              src={afterUrl}
-              alt="Enhanced document"
-              className="max-h-[58vh] w-auto rounded-md object-contain shadow-2xl shadow-black/80"
-            />
+            <>
+              <img
+                src={shownUrl}
+                alt={showOriginal ? 'Page before cleanup' : 'Cleaned-up page'}
+                className="max-h-full max-w-full rounded-sm bg-white object-contain shadow-lg shadow-stone-900/15"
+              />
+              {showOriginal && (
+                <span className="pointer-events-none absolute left-1/2 top-4 -translate-x-1/2 rounded-full bg-stone-900/70 px-3 py-1 text-xs text-white">
+                  Before cleanup
+                </span>
+              )}
+              {isEnhancing && (
+                <span className="absolute right-4 top-4 text-stone-500">
+                  <Spinner className="h-4 w-4" />
+                </span>
+              )}
+            </>
           )}
+        </div>
+
+        <div className="flex justify-center">
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={!ready}
+            onPointerDown={() => setShowOriginal(true)}
+            onPointerUp={() => setShowOriginal(false)}
+            onPointerLeave={() => setShowOriginal(false)}
+            onPointerCancel={() => setShowOriginal(false)}
+            onKeyDown={(e) => {
+              if (e.key === ' ' || e.key === 'Enter') setShowOriginal(true);
+            }}
+            onKeyUp={() => setShowOriginal(false)}
+            onContextMenu={(e) => e.preventDefault()}
+            className="select-none"
+          >
+            <Eye className="h-4 w-4" />
+            Hold to compare with the photo
+          </Button>
         </div>
       </div>
 
-      {/* Right Control Panel */}
-      <div className="lg:col-span-4 flex flex-col gap-4 rounded-3xl border border-slate-800 bg-slate-900/75 p-5">
-        <div>
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-3">
-            Print Filter Preset
-          </h3>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2">
-            {FILTER_CARDS.map((card) => {
-              const active = options.filter === card.id;
-              return (
-                <button
-                  key={card.id}
-                  type="button"
-                  onClick={() => setOptions((o) => ({ ...o, filter: card.id }))}
-                  className={`flex flex-col items-start rounded-2xl border p-3 text-left transition ${
-                    active
-                      ? 'border-sky-400 bg-sky-500/15'
-                      : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
-                  }`}
-                >
-                  <div className="flex w-full items-center justify-between gap-2">
-                    <span className="text-sm font-semibold text-white">
-                      {card.title}
-                    </span>
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                        active
-                          ? 'bg-sky-400 text-slate-950'
-                          : 'bg-slate-800 text-slate-400'
-                      }`}
-                    >
-                      {card.badge}
-                    </span>
-                  </div>
-                  <p className="mt-1 text-xs text-slate-400">{card.desc}</p>
-                </button>
-              );
-            })}
-          </div>
+      {/* Controls */}
+      <div className="flex flex-col gap-5 lg:pt-[3.75rem]">
+        <div className="grid grid-cols-2 gap-3" role="radiogroup" aria-label="Look">
+          {LOOKS.map((look) => {
+            const active = options.filter === look.id;
+            return (
+              <button
+                key={look.id}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                onClick={() => set('filter', look.id)}
+                className={`group flex flex-col overflow-hidden rounded-2xl border bg-white text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-clay-500/60 ${
+                  active
+                    ? 'border-clay-500 ring-2 ring-clay-200'
+                    : 'border-stone-200 hover:border-stone-300'
+                }`}
+              >
+                <div className="flex h-24 items-center justify-center bg-stone-100 p-2">
+                  {thumbUrls[look.id] ? (
+                    <img
+                      src={thumbUrls[look.id]}
+                      alt=""
+                      className="max-h-full max-w-full object-contain shadow-sm"
+                    />
+                  ) : (
+                    <span className="h-16 w-12 rounded-sm bg-stone-200" />
+                  )}
+                </div>
+                <div className="px-3 py-2">
+                  <span className="flex items-center gap-1.5 text-sm font-medium text-stone-900">
+                    {look.title}
+                    {active && <Check className="h-3.5 w-3.5 text-clay-600" />}
+                  </span>
+                  <span className="block text-xs leading-snug text-stone-500">{look.desc}</span>
+                </div>
+              </button>
+            );
+          })}
         </div>
 
-        {/* Fine Adjustments */}
-        <div className="space-y-3 border-t border-slate-800 pt-4">
-          <div className="flex items-center justify-between">
-            <span className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-              Fine Tune
-            </span>
-            <button
-              type="button"
-              onClick={handleReset}
-              className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-slate-200 transition"
-            >
-              <RotateCcw className="h-3 w-3" />
-              Reset
-            </button>
-          </div>
-
-          {options.filter !== 'original' && (
-            <label className="block space-y-1">
-              <div className="flex justify-between text-xs">
-                <span className="text-slate-300">Paper Whiteness</span>
-                <span className="font-mono text-sky-300">{options.whiteness}</span>
-              </div>
-              <input
-                type="range"
+        <div className="rounded-2xl border border-stone-200 bg-white">
+          <button
+            type="button"
+            onClick={() => setShowFineTune((v) => !v)}
+            aria-expanded={showFineTune}
+            className="flex w-full items-center justify-between px-4 py-3 text-sm font-medium text-stone-800"
+          >
+            Fine-tune
+            <ChevronDown
+              className={`h-4 w-4 text-stone-400 transition-transform ${showFineTune ? 'rotate-180' : ''}`}
+            />
+          </button>
+          {showFineTune && (
+            <div className="space-y-4 border-t border-stone-100 px-4 pb-4 pt-3">
+              <Slider
+                label="Brightness"
+                value={options.brightness}
+                min={-50}
+                max={50}
+                onChange={(v) => set('brightness', v)}
+              />
+              <Slider
+                label="Contrast"
+                value={options.contrast}
+                min={-50}
+                max={50}
+                onChange={(v) => set('contrast', v)}
+              />
+              {!isOriginal && (
+                <Slider
+                  label="Paper whiteness"
+                  value={options.whiteness}
+                  min={0}
+                  max={100}
+                  onChange={(v) => set('whiteness', v)}
+                />
+              )}
+              <Slider
+                label="Sharpness"
+                value={options.sharpness}
                 min={0}
                 max={100}
-                value={options.whiteness}
-                onChange={(e) =>
-                  setOptions((o) => ({ ...o, whiteness: Number(e.target.value) }))
-                }
-                className="w-full accent-sky-400"
+                onChange={(v) => set('sharpness', v)}
               />
-            </label>
-          )}
-
-          <label className="block space-y-1">
-            <div className="flex justify-between text-xs">
-              <span className="text-slate-300">Contrast</span>
-              <span className="font-mono text-sky-300">{options.contrast}</span>
-            </div>
-            <input
-              type="range"
-              min={-50}
-              max={50}
-              value={options.contrast}
-              onChange={(e) =>
-                setOptions((o) => ({ ...o, contrast: Number(e.target.value) }))
-              }
-              className="w-full accent-sky-400"
-            />
-          </label>
-
-          <label className="block space-y-1">
-            <div className="flex justify-between text-xs">
-              <span className="text-slate-300">Brightness</span>
-              <span className="font-mono text-sky-300">{options.brightness}</span>
-            </div>
-            <input
-              type="range"
-              min={-50}
-              max={50}
-              value={options.brightness}
-              onChange={(e) =>
-                setOptions((o) => ({ ...o, brightness: Number(e.target.value) }))
-              }
-              className="w-full accent-sky-400"
-            />
-          </label>
-
-          <label className="block space-y-1">
-            <div className="flex justify-between text-xs">
-              <span className="text-slate-300">Text Sharpness</span>
-              <span className="font-mono text-sky-300">{options.sharpness}</span>
-            </div>
-            <input
-              type="range"
-              min={0}
-              max={100}
-              value={options.sharpness}
-              onChange={(e) =>
-                setOptions((o) => ({ ...o, sharpness: Number(e.target.value) }))
-              }
-              className="w-full accent-sky-400"
-            />
-          </label>
-
-          <label className="block space-y-1">
-            <div className="flex justify-between text-xs">
-              <span className="text-slate-300">Fine Deskew</span>
-              <span className="font-mono text-sky-300">{deskewAngle.toFixed(1)}°</span>
-            </div>
-            <input
-              type="range"
-              min={-5}
-              max={5}
-              step={0.2}
-              value={deskewAngle}
-              onChange={(e) => setDeskewAngle(Number(e.target.value))}
-              className="w-full accent-sky-400"
-            />
-          </label>
-
-          {options.filter !== 'original' && (
-            <label className="flex items-center justify-between pt-1 cursor-pointer">
-              <span className="text-xs text-slate-300">Clean Paper Noise</span>
-              <input
-                type="checkbox"
-                checked={options.denoise}
-                onChange={(e) =>
-                  setOptions((o) => ({ ...o, denoise: e.target.checked }))
-                }
-                className="h-4 w-4 accent-sky-400"
+              <Slider
+                label="Straighten"
+                value={deskewAngle}
+                min={-5}
+                max={5}
+                step={0.1}
+                display={`${deskewAngle.toFixed(1)}°`}
+                onChange={setDeskewAngle}
               />
-            </label>
+              {!isOriginal && (
+                <label className="flex cursor-pointer items-center justify-between text-sm text-stone-700">
+                  Reduce grain
+                  <input
+                    type="checkbox"
+                    checked={options.denoise}
+                    onChange={(e) => set('denoise', e.target.checked)}
+                    className="h-4 w-4"
+                  />
+                </label>
+              )}
+              <Button variant="ghost" size="sm" onClick={handleReset} className="-ml-2">
+                <RotateCcw className="h-3.5 w-3.5" />
+                Reset adjustments
+              </Button>
+            </div>
           )}
         </div>
 
-        <button
-          type="button"
-          disabled={isWarping || !afterUrl || isSaving}
-          onClick={() => void handleSave()}
-          className="mt-auto inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-500 px-5 py-3 text-sm font-semibold text-slate-950 shadow-lg shadow-emerald-500/20 hover:bg-emerald-400 disabled:opacity-50 transition"
-        >
-          <Check className="h-4 w-4" />
-          {isSaving ? 'Saving…' : 'Save to Print Queue'}
-        </button>
+        <div className="mt-auto flex flex-col gap-2">
+          <Button
+            variant="primary"
+            size="lg"
+            disabled={!ready || isEnhancing}
+            onClick={handleSave}
+          >
+            <Check className="h-4 w-4" />
+            {isEditing ? 'Save changes' : 'Add to document'}
+          </Button>
+          <Button variant="ghost" onClick={onBackToCrop}>
+            <ArrowLeft className="h-4 w-4" />
+            Back to corners
+          </Button>
+        </div>
       </div>
     </div>
   );
