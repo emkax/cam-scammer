@@ -1,12 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  ArrowRight,
-  Maximize2,
-  RotateCcw,
-  RotateCw,
-  ScanSearch,
-  X,
-} from 'lucide-react';
+import { ArrowLeft, ArrowRight, Maximize, RotateCcw, RotateCw, ScanSearch } from 'lucide-react';
 import {
   blobToPixelBuffer,
   bufferToCanvas,
@@ -17,6 +10,7 @@ import {
   orderQuad,
   rotateBuffer90,
 } from '../lib/imaging/perspective';
+import { WORKING_MAX_DIMENSION } from '../lib/imaging/renderPage';
 import type {
   CropAspect,
   PixelBuffer,
@@ -24,6 +18,7 @@ import type {
   Quad,
   RotationAngle,
 } from '../lib/imaging/types';
+import { Button, IconButton, Spinner } from './ui';
 
 interface CropEditorProps {
   originalBlob: Blob;
@@ -45,10 +40,10 @@ type DragTarget =
   | null;
 
 const ASPECT_OPTIONS: { value: CropAspect; label: string }[] = [
-  { value: 'auto', label: 'Auto Fit' },
+  { value: 'auto', label: 'Match the page' },
   { value: 'a4', label: 'A4' },
-  { value: 'letter', label: 'Letter' },
-  { value: 'legal', label: 'Legal' },
+  { value: 'letter', label: 'US Letter' },
+  { value: 'legal', label: 'US Legal' },
   { value: 'a5', label: 'A5' },
 ];
 
@@ -92,8 +87,10 @@ export const CropEditor: React.FC<CropEditorProps> = ({
   const [dragTarget, setDragTarget] = useState<DragTarget>(null);
   const [loupeCorner, setLoupeCorner] = useState<Point | null>(null);
   const [isLoading, setIsLoading] = useState(true);
-  const [statusBadge, setStatusBadge] = useState<string>(
-    autoDetected ? 'Auto-detected document edges' : 'Adjust corners to fit document'
+  const [status, setStatus] = useState<{ ok: boolean; text: string }>(
+    autoDetected
+      ? { ok: true, text: 'Page edges found. Check the corners, then continue.' }
+      : { ok: false, text: "Couldn't find the page edges. Drag the corners onto the page." }
   );
 
   const measureStage = useCallback((bufW: number, bufH: number) => {
@@ -135,11 +132,11 @@ export const CropEditor: React.FC<CropEditorProps> = ({
     [measureStage]
   );
 
-  // Load original blob once at full resolution (up to 2400px for crisp editing)
+  // Load the photo once at the working resolution the crop corners are stored in
   useEffect(() => {
     let active = true;
     setIsLoading(true);
-    blobToPixelBuffer(originalBlob, 2400)
+    blobToPixelBuffer(originalBlob, WORKING_MAX_DIMENSION)
       .then((buf) => {
         if (!active) return;
         rawBufRef.current = buf;
@@ -175,7 +172,7 @@ export const CropEditor: React.FC<CropEditorProps> = ({
     const size = 128;
     loupe.width = size;
     loupe.height = size;
-    ctx.fillStyle = '#0f172a';
+    ctx.fillStyle = '#292524';
     ctx.fillRect(0, 0, size, size);
 
     const srcCanvas = displayCanvasRef.current;
@@ -199,7 +196,7 @@ export const CropEditor: React.FC<CropEditorProps> = ({
     // Crosshair
     const cx = ((loupeCorner.x - sx) / (sampleRadius * 2)) * size;
     const cy = ((loupeCorner.y - sy) / (sampleRadius * 2)) * size;
-    ctx.strokeStyle = '#38bdf8';
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.moveTo(cx, 0);
@@ -210,7 +207,7 @@ export const CropEditor: React.FC<CropEditorProps> = ({
 
     ctx.beginPath();
     ctx.arc(cx, cy, 5, 0, Math.PI * 2);
-    ctx.strokeStyle = '#f43f5e';
+    ctx.strokeStyle = '#c9693f';
     ctx.lineWidth = 2;
     ctx.stroke();
   }, [loupeCorner]);
@@ -310,16 +307,16 @@ export const CropEditor: React.FC<CropEditorProps> = ({
     if (!curBuf) return;
     const res = detectDocumentQuad(curBuf);
     setQuad(res.quad);
-    setStatusBadge(
+    setStatus(
       res.detected
-        ? `Auto-detected (${Math.round(res.confidence * 100)}% confidence)`
-        : 'Could not lock edges clearly — set to safe frame'
+        ? { ok: true, text: 'Page edges found. Check the corners, then continue.' }
+        : { ok: false, text: "Couldn't find the page edges. Drag the corners onto the page." }
     );
   };
 
   const handleFullFrame = () => {
     setQuad(defaultInsetQuad(imgSize.w, imgSize.h, 0));
-    setStatusBadge('Full frame selected');
+    setStatus({ ok: true, text: 'Using the whole photo.' });
   };
 
   const screenQuad = quad.map(imageToScreen) as Quad;
@@ -333,68 +330,39 @@ export const CropEditor: React.FC<CropEditorProps> = ({
     loupeCorner !== null && loupeCorner.x < imgSize.w * 0.5;
 
   return (
-    <div className="flex flex-col gap-4">
-      {/* Top Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/75 px-4 py-3">
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={onCancel}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 transition"
+    <div className="mx-auto flex max-w-4xl flex-col gap-4">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-semibold text-stone-900">Adjust the corners</h2>
+          <p
+            role="status"
+            className={`mt-1 text-sm ${status.ok ? 'text-stone-500' : 'text-clay-700'}`}
           >
-            <X className="h-3.5 w-3.5" />
-            Back
-          </button>
-          <div>
-            <h2 className="text-base font-semibold text-white">
-              Align & Crop Document Corners
-            </h2>
-            <p className="text-xs text-sky-300">{statusBadge}</p>
-          </div>
+            {status.text}
+          </p>
         </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={handleAutoDetect}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 transition"
-          >
-            <ScanSearch className="h-3.5 w-3.5 text-sky-400" />
-            Auto-Detect
-          </button>
-          <button
-            type="button"
-            onClick={handleFullFrame}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 transition"
-          >
-            <Maximize2 className="h-3.5 w-3.5" />
-            Full Frame
-          </button>
-          <button
-            type="button"
-            onClick={() => handleRotate('ccw')}
-            title="Rotate 90° Left"
-            className="inline-flex items-center gap-1 rounded-xl border border-slate-700 bg-slate-800 px-2.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 transition"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-            90°
-          </button>
-          <button
-            type="button"
-            onClick={() => handleRotate('cw')}
-            title="Rotate 90° Right"
-            className="inline-flex items-center gap-1 rounded-xl border border-slate-700 bg-slate-800 px-2.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 transition"
-          >
-            <RotateCw className="h-3.5 w-3.5" />
-            90°
-          </button>
+        <div className="flex flex-wrap items-center gap-1">
+          <IconButton label="Rotate left" onClick={() => handleRotate('ccw')}>
+            <RotateCcw className="h-4 w-4" />
+          </IconButton>
+          <IconButton label="Rotate right" onClick={() => handleRotate('cw')}>
+            <RotateCw className="h-4 w-4" />
+          </IconButton>
+          <Button variant="ghost" size="sm" onClick={handleAutoDetect}>
+            <ScanSearch className="h-4 w-4" />
+            Find edges
+          </Button>
+          <Button variant="ghost" size="sm" onClick={handleFullFrame}>
+            <Maximize className="h-4 w-4" />
+            Whole photo
+          </Button>
         </div>
       </div>
 
-      {/* Interactive Crop Canvas Stage */}
+      {/* Interactive crop stage */}
       <div
         ref={stageRef}
-        className="relative h-[58vh] min-h-[380px] w-full select-none overflow-hidden rounded-3xl border border-slate-800 bg-slate-950"
+        className="relative h-[60vh] min-h-[360px] w-full select-none overflow-hidden rounded-3xl bg-stone-200/70"
       >
         <canvas
           ref={displayCanvasRef}
@@ -405,7 +373,6 @@ export const CropEditor: React.FC<CropEditorProps> = ({
             width: stageBox.width,
             height: stageBox.height,
           }}
-          className="rounded-sm shadow-2xl"
         />
 
         {!isLoading && (
@@ -415,23 +382,23 @@ export const CropEditor: React.FC<CropEditorProps> = ({
             onPointerCancel={handlePointerUp}
             className="absolute inset-0 h-full w-full touch-none"
           >
-            {/* Darkened outside overlay */}
-            <path d={maskPath} fill="rgba(2, 6, 23, 0.62)" fillRule="evenodd" />
+            {/* Dim everything outside the page */}
+            <path d={maskPath} fill="rgba(41, 37, 36, 0.55)" fillRule="evenodd" />
 
-            {/* Quad border */}
             <polygon
               points={screenQuad.map((p) => `${p.x},${p.y}`).join(' ')}
               fill="none"
-              stroke="#38bdf8"
+              stroke="#d9845c"
               strokeWidth={2.5}
               strokeLinejoin="round"
             />
 
-            {/* Edge midpoint drag handles */}
+            {/* Edge handles: drag a side to move both of its corners */}
             {screenQuad.map((p, i) => {
               const next = screenQuad[(i + 1) % 4];
               const mx = (p.x + next.x) * 0.5;
               const my = (p.y + next.y) * 0.5;
+              const angle = (Math.atan2(next.y - p.y, next.x - p.x) * 180) / Math.PI;
               return (
                 <g key={`edge-${i}`}>
                   <line
@@ -440,41 +407,44 @@ export const CropEditor: React.FC<CropEditorProps> = ({
                     x2={next.x}
                     y2={next.y}
                     stroke="transparent"
-                    strokeWidth={18}
+                    strokeWidth={22}
                     className="cursor-move"
                     onPointerDown={(e) => handlePointerDownEdge(i, e)}
                   />
-                  <circle
-                    cx={mx}
-                    cy={my}
-                    r={5.5}
-                    fill="#0f172a"
-                    stroke="#38bdf8"
-                    strokeWidth={2}
+                  <rect
+                    x={mx - 12}
+                    y={my - 4}
+                    width={24}
+                    height={8}
+                    rx={4}
+                    fill="#ffffff"
+                    stroke="#c9693f"
+                    strokeWidth={1.5}
+                    transform={`rotate(${angle} ${mx} ${my})`}
                     className="pointer-events-none"
                   />
                 </g>
               );
             })}
 
-            {/* 4 Corner Handles */}
+            {/* Corner handles */}
             {screenQuad.map((p, i) => (
               <g key={`corner-${i}`}>
                 <circle
                   cx={p.x}
                   cy={p.y}
-                  r={18}
-                  fill="rgba(56, 189, 248, 0.14)"
+                  r={22}
+                  fill="transparent"
                   className="cursor-grab active:cursor-grabbing"
                   onPointerDown={(e) => handlePointerDownCorner(i, e)}
                 />
                 <circle
                   cx={p.x}
                   cy={p.y}
-                  r={8}
-                  fill="#38bdf8"
-                  stroke="#ffffff"
-                  strokeWidth={2.5}
+                  r={10}
+                  fill="rgba(255, 255, 255, 0.95)"
+                  stroke="#c9693f"
+                  strokeWidth={3}
                   className="pointer-events-none"
                 />
               </g>
@@ -482,61 +452,61 @@ export const CropEditor: React.FC<CropEditorProps> = ({
           </svg>
         )}
 
-        {/* 2.5x Magnifier Loupe */}
+        {/* Magnifier while dragging a corner */}
         {loupeCorner && (
           <div
             className={`pointer-events-none absolute top-4 ${
               loupeOnRight ? 'right-4' : 'left-4'
-            } overflow-hidden rounded-full border-2 border-sky-400 shadow-2xl shadow-black/70`}
+            } overflow-hidden rounded-full border-4 border-white shadow-xl`}
           >
             <canvas ref={loupeCanvasRef} className="block h-32 w-32" />
           </div>
         )}
 
         {isLoading && (
-          <div className="absolute inset-0 flex items-center justify-center bg-slate-950/80 text-sm text-slate-300">
-            Loading high-resolution frame…
+          <div className="absolute inset-0 flex items-center justify-center gap-2 text-sm text-stone-500">
+            <Spinner className="h-4 w-4" />
+            Loading photo…
           </div>
         )}
       </div>
 
-      {/* Bottom Aspect & Confirm Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-800 bg-slate-900/80 px-5 py-4">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs font-medium uppercase tracking-wider text-slate-400 mr-1">
-            Target Ratio:
-          </span>
-          {ASPECT_OPTIONS.map((opt) => (
-            <button
-              key={opt.value}
-              type="button"
-              onClick={() => setCropAspect(opt.value)}
-              className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                cropAspect === opt.value
-                  ? 'bg-sky-500 text-slate-950 font-semibold'
-                  : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-              }`}
-            >
-              {opt.label}
-            </button>
-          ))}
-        </div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Button variant="secondary" onClick={onCancel}>
+          <ArrowLeft className="h-4 w-4" />
+          Back
+        </Button>
 
-        <button
-          type="button"
-          disabled={isLoading}
-          onClick={() =>
-            onConfirm({
-              quad: orderQuad(quad),
-              rotation,
-              cropAspect,
-            })
-          }
-          className="inline-flex items-center gap-2 rounded-2xl bg-sky-500 px-6 py-3 text-sm font-semibold text-slate-950 shadow-lg shadow-sky-500/25 hover:bg-sky-400 disabled:opacity-50 transition"
-        >
-          Warp & Enhance
-          <ArrowRight className="h-4 w-4" />
-        </button>
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="flex items-center gap-2 text-sm text-stone-600">
+            Page shape
+            <select
+              value={cropAspect}
+              onChange={(e) => setCropAspect(e.target.value as CropAspect)}
+              className="h-11 rounded-xl border border-stone-200 bg-white px-3 text-sm text-stone-800 shadow-sm outline-none focus:border-clay-400 focus:ring-2 focus:ring-clay-200"
+            >
+              {ASPECT_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <Button
+            variant="primary"
+            disabled={isLoading}
+            onClick={() =>
+              onConfirm({
+                quad: orderQuad(quad),
+                rotation,
+                cropAspect,
+              })
+            }
+          >
+            Continue
+            <ArrowRight className="h-4 w-4" />
+          </Button>
+        </div>
       </div>
     </div>
   );
