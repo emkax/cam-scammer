@@ -1,0 +1,41 @@
+@media screen {
+  #print-sheets-root {
+    display: none !important;
+  }
+}
+
+@media print {
+  #app-shell {
+    display: none !important;
+  }
+
+  #print-sheets-root {
+    display: block !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+
+  html,
+  body {
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .print-sheet {
+    position: relative;
+    overflow: hidden;
+    background: #ffffff !important;
+    page-break-after: always;
+    break-after: page;
+  }
+
+  .print-sheet:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+}
