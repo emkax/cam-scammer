@@ -15,16 +15,21 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
-/** Separable 1D sliding-window maximum (morphological dilation) on single-channel array */
-function dilateChannel1D(
+/**
+ * Separable sliding-window maximum (dilation) or minimum (erosion) over a square
+ * window of the given radius, on a single-channel array. O(1) per pixel.
+ */
+function morphChannel(
   src: Uint8Array,
   w: number,
   h: number,
-  radius: number
+  radius: number,
+  mode: 'max' | 'min' = 'max'
 ): Uint8Array {
   const tmp = new Uint8Array(w * h);
   const out = new Uint8Array(w * h);
   const deque = new Int32Array(Math.max(w, h));
+  const isMax = mode === 'max';
 
   for (let y = 0; y < h; y++) {
     const row = y * w;
@@ -33,7 +38,10 @@ function dilateChannel1D(
     for (let x = 0; x < w + radius; x++) {
       if (x < w) {
         const val = src[row + x];
-        while (tail > head && src[row + deque[tail - 1]] <= val) {
+        while (
+          tail > head &&
+          (isMax ? src[row + deque[tail - 1]] <= val : src[row + deque[tail - 1]] >= val)
+        ) {
           tail--;
         }
         deque[tail++] = x;
@@ -52,7 +60,10 @@ function dilateChannel1D(
     for (let y = 0; y < h + radius; y++) {
       if (y < h) {
         const val = tmp[y * w + x];
-        while (tail > head && tmp[deque[tail - 1] * w + x] <= val) {
+        while (
+          tail > head &&
+          (isMax ? tmp[deque[tail - 1] * w + x] <= val : tmp[deque[tail - 1] * w + x] >= val)
+        ) {
           tail--;
         }
         deque[tail++] = y;
@@ -127,8 +138,14 @@ function boxBlurChannel(
 }
 
 /**
- * Estimates local paper lighting and shadows using morphological closing/dilation
- * at a coarse resolution, then divides out uneven illumination per RGB channel.
+ * Estimates the paper's lighting (including shadows) at a coarse resolution and
+ * divides it out per RGB channel so the sheet becomes evenly lit.
+ *
+ * A local maximum filter removes the ink and leaves the paper level. On its own
+ * that also treats any large solid area (black boxes, dark headers, colour photos)
+ * as "paper in shadow" and bleaches it. To avoid that, areas that are far darker
+ * than the surrounding paper, or clearly coloured, and are enclosed by paper are
+ * recognised as printed content and get the surrounding paper level instead.
  */
 export function normalizeIllumination(src: PixelBuffer): PixelBuffer {
   const { buffer: coarse } = downscaleBuffer(src, 240);
@@ -148,10 +165,42 @@ export function normalizeIllumination(src: PixelBuffer): PixelBuffer {
 
   const dilateRadius = Math.max(6, Math.round(Math.min(cw, ch) * 0.045));
   const blurRadius = Math.max(4, Math.round(dilateRadius * 0.75));
+  const islandRadius = Math.max(12, Math.round(Math.min(cw, ch) * 0.3));
 
-  const bgR = boxBlurChannel(dilateChannel1D(rChan, cw, ch, dilateRadius), cw, ch, blurRadius);
-  const bgG = boxBlurChannel(dilateChannel1D(gChan, cw, ch, dilateRadius), cw, ch, blurRadius);
-  const bgB = boxBlurChannel(dilateChannel1D(bChan, cw, ch, dilateRadius), cw, ch, blurRadius);
+  // Paper level with ink removed (follows shadows, but also follows big solid areas)
+  const dR = morphChannel(rChan, cw, ch, dilateRadius, 'max');
+  const dG = morphChannel(gChan, cw, ch, dilateRadius, 'max');
+  const dB = morphChannel(bChan, cw, ch, dilateRadius, 'max');
+  // Same with enclosed dark islands filled in by a large closing
+  const close = (c: Uint8Array) =>
+    morphChannel(morphChannel(c, cw, ch, islandRadius, 'max'), cw, ch, islandRadius, 'min');
+  const cR = close(dR);
+  const cG = close(dG);
+  const cB = close(dB);
+
+  const mR = new Uint8Array(cn);
+  const mG = new Uint8Array(cn);
+  const mB = new Uint8Array(cn);
+  for (let i = 0; i < cn; i++) {
+    const lumD = 0.299 * dR[i] + 0.587 * dG[i] + 0.114 * dB[i];
+    const lumC = 0.299 * cR[i] + 0.587 * cG[i] + 0.114 * cB[i];
+    const ratio = lumD / Math.max(1, lumC);
+    const relChroma =
+      (Math.max(dR[i], dG[i], dB[i]) - Math.min(dR[i], dG[i], dB[i])) / Math.max(1, lumD);
+    // Even deep shadows rarely drop paper below ~40% brightness, and they stay
+    // roughly neutral; black/dark fills sit well below that, colour fills are saturated.
+    const content = Math.max(
+      1 - smoothstep(0.24, 0.38, ratio),
+      ratio < 0.97 ? smoothstep(0.3, 0.45, relChroma) : 0
+    );
+    mR[i] = dR[i] + (cR[i] - dR[i]) * content;
+    mG[i] = dG[i] + (cG[i] - dG[i]) * content;
+    mB[i] = dB[i] + (cB[i] - dB[i]) * content;
+  }
+
+  const bgR = boxBlurChannel(mR, cw, ch, blurRadius);
+  const bgG = boxBlurChannel(mG, cw, ch, blurRadius);
+  const bgB = boxBlurChannel(mB, cw, ch, blurRadius);
 
   const dst = createPixelBuffer(src.width, src.height);
   const s = src.data;
@@ -435,6 +484,7 @@ function applyCrispBW(
   );
   const contrastShift = options.contrast * 0.35;
   const band = 14;
+  const inkLevel = 96 + options.contrast * 0.4;
 
   const dst = createPixelBuffer(w, h);
   const d = dst.data;
@@ -468,7 +518,10 @@ function applyCrispBW(
       } else {
         const sauvolaT = mean * (1 + k * (std / 128 - 1)) + contrastShift;
         const t = smoothstep(sauvolaT - band, sauvolaT + band, v);
-        outVal = clampByte(t * 255);
+        // Sauvola alone turns the inside of large solid dark areas grey or white;
+        // anything this dark on evenly lit paper is ink.
+        const inkT = smoothstep(inkLevel - 16, inkLevel + 16, v);
+        outVal = clampByte(Math.min(t, inkT) * 255);
       }
 
       const di = (y * w + x) * 4;

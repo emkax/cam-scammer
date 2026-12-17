@@ -119,4 +119,45 @@ describe('enhanceDocument print-quality pipeline', () => {
     expect(stats.shadowPaperMean).toBeGreaterThan(235);
     expect(stats.textMean).toBeLessThan(75);
   });
+
+  it('keeps large solid dark areas dark instead of treating them as shadow', () => {
+    const W = 400;
+    const H = 560;
+    const buf = createPixelBuffer(W, H);
+    const block = (x: number, y: number) => x > 200 && x < 380 && y > 300 && y < 460;
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = (y * W + x) * 4;
+        // Lighting falls off toward the left edge
+        const light = 0.6 + 0.4 * Math.min(1, x / 300);
+        const v = block(x, y) ? 38 : 232;
+        buf.data[i] = v * light;
+        buf.data[i + 1] = v * light;
+        buf.data[i + 2] = (v - 8) * light;
+        buf.data[i + 3] = 255;
+      }
+    }
+
+    const meanLum = (out: PixelBuffer, pred: (x: number, y: number) => boolean) => {
+      let sum = 0;
+      let n = 0;
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          if (!pred(x, y)) continue;
+          const i = (y * W + x) * 4;
+          sum += (out.data[i] + out.data[i + 1] + out.data[i + 2]) / 3;
+          n++;
+        }
+      }
+      return sum / n;
+    };
+    const blockInterior = (x: number, y: number) => x > 230 && x < 350 && y > 330 && y < 430;
+    const shadedPaper = (x: number, y: number) => x > 10 && x < 60 && y > 40 && y < 520;
+
+    for (const filter of ['print-clean', 'grayscale-print', 'crisp-bw'] as const) {
+      const out = enhanceDocument(buf, { ...DEFAULT_ENHANCEMENT_OPTIONS, filter });
+      expect(meanLum(out, blockInterior)).toBeLessThan(40);
+      expect(meanLum(out, shadedPaper)).toBeGreaterThan(240);
+    }
+  });
 });
