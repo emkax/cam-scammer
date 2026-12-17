@@ -365,11 +365,13 @@ function scoreQuadCandidate(
   const { valid, rectangularity } = internalAnglesValid(quad);
   if (!valid) return -1;
 
-  const samplesPerSide = 26;
+  const samplesPerSide = 32;
+  const totalSamples = samplesPerSide * 4;
   let totalEdgeScore = 0;
   let hitCount = 0;
-  const totalSamples = samplesPerSide * 4;
-  let contrastHits = 0;
+  let minSideCoverage = 1;
+  let insideBrighter = 0;
+  let insideDarker = 0;
 
   const cx = (quad[0].x + quad[1].x + quad[2].x + quad[3].x) * 0.25;
   const cy = (quad[0].y + quad[1].y + quad[2].y + quad[3].y) * 0.25;
@@ -382,7 +384,7 @@ function scoreQuadCandidate(
     const len = Math.hypot(ex, ey);
     if (len < 16) return -1;
 
-    // Unit outward-ish normal
+    // Unit outward normal
     let nx = -ey / len;
     let ny = ex / len;
     const mx = (a.x + b.x) * 0.5;
@@ -392,6 +394,7 @@ function scoreQuadCandidate(
       ny = -ny;
     }
 
+    let sideHits = 0;
     for (let s = 1; s <= samplesPerSide; s++) {
       const t = s / (samplesPerSide + 1);
       const px = a.x + ex * t;
@@ -410,40 +413,394 @@ function scoreQuadCandidate(
         if (val > bestAligned) bestAligned = val;
       }
 
-      if (bestAligned > 22) hitCount++;
-      totalEdgeScore += Math.min(bestAligned, 160);
+      if (bestAligned > 22) sideHits++;
+      totalEdgeScore += Math.min(bestAligned, 80);
 
-      // Check paper interior vs exterior brightness delta
-      const inX = Math.round(px - nx * 6);
-      const inY = Math.round(py - ny * 6);
-      const outX = Math.round(px + nx * 6);
-      const outY = Math.round(py + ny * 6);
+      // Paper interior vs exterior brightness: a real sheet has a consistent sign all round
+      const inX = Math.round(px - nx * 5);
+      const inY = Math.round(py - ny * 5);
+      const outX = Math.round(px + nx * 5);
+      const outY = Math.round(py + ny * 5);
       if (
         inX >= 0 && inX < w && inY >= 0 && inY < h &&
         outX >= 0 && outX < w && outY >= 0 && outY < h
       ) {
-        if (gray[inY * w + inX] > gray[outY * w + outX] + 10) {
-          contrastHits++;
-        }
+        const inside = gray[inY * w + inX];
+        const outside = gray[outY * w + outX];
+        if (inside > outside + 6) insideBrighter++;
+        else if (outside > inside + 6) insideDarker++;
       }
     }
+    hitCount += sideHits;
+    minSideCoverage = Math.min(minSideCoverage, sideHits / samplesPerSide);
   }
 
-  const edgeStrength = totalEdgeScore / (totalSamples * 100);
+  const edgeStrength = totalEdgeScore / (totalSamples * 80);
   const edgeCoverage = hitCount / totalSamples;
-  const contrastRatio = contrastHits / totalSamples;
+  const polarity = Math.abs(insideBrighter - insideDarker) / totalSamples;
 
   if (edgeCoverage < 0.28) return -1;
 
   const areaScore = Math.min(1, areaRatio / 0.6);
   return (
-    edgeStrength * 0.36 +
-    edgeCoverage * 0.32 +
+    edgeCoverage * 0.26 +
+    minSideCoverage * 0.2 +
+    edgeStrength * 0.14 +
     areaScore * 0.14 +
     rectangularity * 0.1 +
-    contrastRatio * 0.08
+    polarity * 0.16
   );
 }
+
+function pointInConvexQuad(p: Point, quad: Quad): boolean {
+  let sign = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = quad[i];
+    const b = quad[(i + 1) % 4];
+    const cross = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+    const s = cross >= 0 ? 1 : -1;
+    if (sign === 0) sign = s;
+    else if (s !== sign) return false;
+  }
+  return true;
+}
+
+interface FitLine {
+  /** A point on the line */
+  px: number;
+  py: number;
+  /** Unit direction */
+  dx: number;
+  dy: number;
+}
+
+/** Bilinear luminance lookup (pixel-centre convention), clamped to the image. */
+function sampleLum(buf: PixelBuffer, x: number, y: number): number {
+  const w = buf.width;
+  const h = buf.height;
+  const cx = x < 0 ? 0 : x > w - 1 ? w - 1 : x;
+  const cy = y < 0 ? 0 : y > h - 1 ? h - 1 : y;
+  const x0 = Math.floor(cx);
+  const y0 = Math.floor(cy);
+  const x1 = x0 < w - 1 ? x0 + 1 : x0;
+  const y1 = y0 < h - 1 ? y0 + 1 : y0;
+  const fx = cx - x0;
+  const fy = cy - y0;
+  const d = buf.data;
+  const i00 = (y0 * w + x0) * 4;
+  const i10 = (y0 * w + x1) * 4;
+  const i01 = (y1 * w + x0) * 4;
+  const i11 = (y1 * w + x1) * 4;
+  const l00 = 0.299 * d[i00] + 0.587 * d[i00 + 1] + 0.114 * d[i00 + 2];
+  const l10 = 0.299 * d[i10] + 0.587 * d[i10 + 1] + 0.114 * d[i10 + 2];
+  const l01 = 0.299 * d[i01] + 0.587 * d[i01 + 1] + 0.114 * d[i01 + 2];
+  const l11 = 0.299 * d[i11] + 0.587 * d[i11 + 1] + 0.114 * d[i11 + 2];
+  return (
+    l00 * (1 - fx) * (1 - fy) + l10 * fx * (1 - fy) + l01 * (1 - fx) * fy + l11 * fx * fy
+  );
+}
+
+interface EdgeSample {
+  x: number;
+  y: number;
+  weight: number;
+}
+
+/**
+ * Walks along one side of a rough quad and, at evenly spaced stations, searches
+ * along the outward normal for the paper boundary: the outermost strong
+ * brightness step of the side's dominant polarity. Picking the outermost step
+ * keeps printed frames, table borders and header bars near the edge from
+ * pulling the fit inward. Returns sub-pixel edge locations.
+ */
+function collectEdgeSamples(
+  buf: PixelBuffer,
+  a: Point,
+  b: Point,
+  nx: number,
+  ny: number,
+  searchHalf: number,
+  proximitySigma: number,
+  polarity: 1 | -1 | 0
+): { samples: EdgeSample[]; stations: number; polarity: 1 | -1 } {
+  const ex = b.x - a.x;
+  const ey = b.y - a.y;
+  const len = Math.hypot(ex, ey);
+  const tx = ex / len;
+  const ty = ey / len;
+  const stations = Math.max(20, Math.min(140, Math.round(len / 8)));
+  const tangentialHalf = Math.max(1, Math.min(4, Math.round(len / 220)));
+  const S = Math.max(3, Math.round(searchHalf));
+  const span = 2 * S + 5;
+  const offset = S + 2;
+  const profile = new Float32Array(span);
+  const grad = new Float32Array(span);
+  // Smoothed outward gradient per station; positive = brightness falls moving outward
+  const profiles: Float32Array[] = [];
+  const bases: Point[] = [];
+  // Net brightness change across the window (inner end minus outer end)
+  let netDrop = 0;
+
+  for (let s = 0; s < stations; s++) {
+    const t = 0.06 + (0.88 * (s + 0.5)) / stations;
+    const bx = a.x + ex * t;
+    const by = a.y + ey * t;
+
+    for (let i = 0; i < span; i++) {
+      const k = i - offset;
+      const px = bx + nx * k;
+      const py = by + ny * k;
+      let acc = 0;
+      for (let j = -tangentialHalf; j <= tangentialHalf; j++) {
+        acc += sampleLum(buf, px + tx * j, py + ty * j);
+      }
+      profile[i] = acc / (2 * tangentialHalf + 1);
+    }
+    for (let i = 1; i < span - 1; i++) grad[i] = (profile[i - 1] - profile[i + 1]) * 0.5;
+    const sm = new Float32Array(span);
+    for (let i = 2; i < span - 2; i++) {
+      sm[i] = (grad[i - 1] + 2 * grad[i] + grad[i + 1]) * 0.25;
+    }
+    netDrop += profile[0] - profile[span - 1];
+    profiles.push(sm);
+    bases.push({ x: bx, y: by });
+  }
+
+  // Paper brighter than its surroundings => brightness falls moving outward (+1).
+  // Using the net change rather than the strongest step keeps dark printed borders
+  // just inside the edge from flipping the decision.
+  const chosen: 1 | -1 = polarity !== 0 ? polarity : netDrop >= 0 ? 1 : -1;
+  // Minimum brightness step (grey levels per pixel) that counts as a real edge
+  const minStep = 2.5;
+  const samples: EdgeSample[] = [];
+
+  for (let s = 0; s < stations; s++) {
+    const sm = profiles[s];
+    let best = 0;
+    const peaks: { i: number; v: number }[] = [];
+    for (let i = 3; i < span - 3; i++) {
+      const c = chosen * sm[i];
+      if (c < minStep || c < chosen * sm[i - 1] || c < chosen * sm[i + 1]) continue;
+      const k = i - offset;
+      const prox =
+        proximitySigma > 0 ? Math.exp(-(k * k) / (2 * proximitySigma * proximitySigma)) : 1;
+      const v = c * (0.35 + 0.65 * prox);
+      peaks.push({ i, v });
+      if (v > best) best = v;
+    }
+    if (peaks.length === 0) continue;
+
+    let pick = -1;
+    for (const p of peaks) {
+      if (p.v >= best * 0.55 && p.i > pick) pick = p.i;
+    }
+    const l = chosen * sm[pick - 1];
+    const c = chosen * sm[pick];
+    const r = chosen * sm[pick + 1];
+    const den = l - 2 * c + r;
+    const sub = Math.abs(den) > 1e-6 ? Math.max(-0.5, Math.min(0.5, (0.5 * (l - r)) / den)) : 0;
+    const k = pick - offset + sub;
+    samples.push({
+      x: bases[s].x + nx * k,
+      y: bases[s].y + ny * k,
+      weight: Math.min(c, 60),
+    });
+  }
+  return { samples, stations, polarity: chosen };
+}
+
+function fitLineTLS(pts: EdgeSample[], mask: Uint8Array): FitLine | null {
+  let sw = 0;
+  let mx = 0;
+  let my = 0;
+  for (let i = 0; i < pts.length; i++) {
+    if (!mask[i]) continue;
+    sw += pts[i].weight;
+    mx += pts[i].x * pts[i].weight;
+    my += pts[i].y * pts[i].weight;
+  }
+  if (sw <= 0) return null;
+  mx /= sw;
+  my /= sw;
+  let sxx = 0;
+  let sxy = 0;
+  let syy = 0;
+  for (let i = 0; i < pts.length; i++) {
+    if (!mask[i]) continue;
+    const dx = pts[i].x - mx;
+    const dy = pts[i].y - my;
+    const w = pts[i].weight;
+    sxx += w * dx * dx;
+    sxy += w * dx * dy;
+    syy += w * dy * dy;
+  }
+  const theta = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+  return { px: mx, py: my, dx: Math.cos(theta), dy: Math.sin(theta) };
+}
+
+function lineDistance(line: FitLine, x: number, y: number): number {
+  return Math.abs((x - line.px) * line.dy - (y - line.py) * line.dx);
+}
+
+/** Deterministic RANSAC + weighted total-least-squares line fit. */
+function fitLineRobust(
+  pts: EdgeSample[],
+  tol: number
+): { line: FitLine; inliers: number } | null {
+  const n = pts.length;
+  if (n < 6) return null;
+
+  let bestCount = -1;
+  let bestMask: Uint8Array | null = null;
+  const trials = Math.min(120, (n * (n - 1)) / 2);
+  const mask = new Uint8Array(n);
+
+  for (let it = 0; it < trials; it++) {
+    const i = (it * 7919 + 3) % n;
+    const j = (it * 104729 + 11 + Math.floor(n / 2)) % n;
+    if (i === j) continue;
+    const ax = pts[i].x;
+    const ay = pts[i].y;
+    const dx = pts[j].x - ax;
+    const dy = pts[j].y - ay;
+    const len = Math.hypot(dx, dy);
+    if (len < 4) continue;
+    const cand: FitLine = { px: ax, py: ay, dx: dx / len, dy: dy / len };
+    let count = 0;
+    for (let k = 0; k < n; k++) {
+      const inl = lineDistance(cand, pts[k].x, pts[k].y) <= tol ? 1 : 0;
+      mask[k] = inl;
+      count += inl * pts[k].weight;
+    }
+    if (count > bestCount) {
+      bestCount = count;
+      bestMask = new Uint8Array(mask);
+    }
+  }
+  if (!bestMask) return null;
+
+  let line = fitLineTLS(pts, bestMask);
+  if (!line) return null;
+  for (let pass = 0; pass < 3; pass++) {
+    for (let k = 0; k < n; k++) {
+      bestMask[k] = lineDistance(line, pts[k].x, pts[k].y) <= tol ? 1 : 0;
+    }
+    const next = fitLineTLS(pts, bestMask);
+    if (!next) break;
+    line = next;
+  }
+  let inliers = 0;
+  for (let k = 0; k < n; k++) if (bestMask[k]) inliers++;
+  return { line, inliers };
+}
+
+function intersectLines(l1: FitLine, l2: FitLine): Point | null {
+  const den = l1.dx * l2.dy - l1.dy * l2.dx;
+  if (Math.abs(den) < 1e-6) return null;
+  const t = ((l2.px - l1.px) * l2.dy - (l2.py - l1.py) * l2.dx) / den;
+  return { x: l1.px + l1.dx * t, y: l1.py + l1.dy * t };
+}
+
+/**
+ * Snaps a rough document quad onto the actual paper edges with sub-pixel accuracy.
+ * Each side is re-measured at full resolution, fitted with a robust straight line,
+ * and the corners are recomputed as line intersections. That also recovers corners
+ * that are folded, rounded, or slightly hidden. Sides that cannot be measured
+ * reliably keep their rough position.
+ */
+export function refineQuadEdges(src: PixelBuffer, quad: Quad, searchHalfPx?: number): Quad {
+  const w = src.width;
+  const h = src.height;
+  const diag = Math.hypot(w, h);
+  const S = searchHalfPx ?? Math.max(6, diag * 0.012);
+
+  const cx = (quad[0].x + quad[1].x + quad[2].x + quad[3].x) * 0.25;
+  const cy = (quad[0].y + quad[1].y + quad[2].y + quad[3].y) * 0.25;
+
+  const lines: FitLine[] = [];
+  for (let side = 0; side < 4; side++) {
+    const a = quad[side];
+    const b = quad[(side + 1) % 4];
+    const ex = b.x - a.x;
+    const ey = b.y - a.y;
+    const len = Math.hypot(ex, ey);
+    const coarse: FitLine = { px: a.x, py: a.y, dx: ex / len, dy: ey / len };
+    if (len < 24) {
+      lines.push(coarse);
+      continue;
+    }
+    let nx = -ey / len;
+    let ny = ex / len;
+    if (((a.x + b.x) * 0.5 - cx) * nx + ((a.y + b.y) * 0.5 - cy) * ny < 0) {
+      nx = -nx;
+      ny = -ny;
+    }
+
+    // Pass 1: wide search biased toward the rough edge
+    const pass1 = collectEdgeSamples(src, a, b, nx, ny, S, S * 0.6, 0);
+    const tol1 = Math.max(1.2, diag * 0.0012);
+    const fit1 = fitLineRobust(pass1.samples, tol1);
+    if (!fit1 || fit1.inliers < pass1.stations * 0.3) {
+      lines.push(coarse);
+      continue;
+    }
+
+    // Pass 2: narrow search around the first fit for sub-pixel precision
+    const fa = projectOntoLine(fit1.line, a);
+    const fb = projectOntoLine(fit1.line, b);
+    const pass2 = collectEdgeSamples(
+      src,
+      fa,
+      fb,
+      nx,
+      ny,
+      Math.max(3, tol1 * 3),
+      0,
+      pass1.polarity
+    );
+    const fit2 = fitLineRobust(pass2.samples, Math.max(0.8, tol1 * 0.75));
+    const best =
+      fit2 && fit2.inliers >= pass2.stations * 0.3 ? fit2.line : fit1.line;
+
+    // Reject fits that drift too far from the rough side
+    const cosAng = Math.abs(best.dx * coarse.dx + best.dy * coarse.dy);
+    const midX = (a.x + b.x) * 0.5;
+    const midY = (a.y + b.y) * 0.5;
+    if (cosAng < Math.cos((6 * Math.PI) / 180) || lineDistance(best, midX, midY) > S * 1.5) {
+      lines.push(coarse);
+      continue;
+    }
+    lines.push(best);
+  }
+
+  const refined: Point[] = [];
+  for (let i = 0; i < 4; i++) {
+    const prev = lines[(i + 3) % 4];
+    const cur = lines[i];
+    const p = intersectLines(prev, cur);
+    if (!p || Math.hypot(p.x - quad[i].x, p.y - quad[i].y) > Math.max(S * 4, diag * 0.06)) {
+      return quad;
+    }
+    refined.push({
+      x: Math.max(0, Math.min(w - 1, p.x)),
+      y: Math.max(0, Math.min(h - 1, p.y)),
+    });
+  }
+
+  const out = refined as Quad;
+  if (!isConvexQuad(out)) return quad;
+  const areaRatio = quadArea(out) / Math.max(1, quadArea(quad));
+  if (areaRatio < 0.8 || areaRatio > 1.25) return quad;
+  return out;
+}
+
+function projectOntoLine(line: FitLine, p: Point): Point {
+  const t = (p.x - line.px) * line.dx + (p.y - line.py) * line.dy;
+  return { x: line.px + line.dx * t, y: line.py + line.dy * t };
+}
+
+/** Real sheets score ~0.75-1.0; textured backgrounds without a page stay below ~0.45. */
+const MIN_DETECTION_SCORE = 0.5;
 
 export function defaultInsetQuad(width: number, height: number, insetRatio = 0.04): Quad {
   const dx = Math.round(width * insetRatio);
@@ -460,7 +817,10 @@ export function defaultInsetQuad(width: number, height: number, insetRatio = 0.0
  * Automatically detects the 4 corners of a document sheet inside `src`.
  * Falls back gracefully to a 4% inset quad with `detected: false`.
  */
-export function detectDocumentQuad(src: PixelBuffer): DetectionResult {
+export function detectDocumentQuad(
+  src: PixelBuffer,
+  options: { refine?: boolean } = {}
+): DetectionResult {
   if (src.width < 32 || src.height < 32) {
     return {
       quad: defaultInsetQuad(src.width, src.height),
@@ -469,7 +829,7 @@ export function detectDocumentQuad(src: PixelBuffer): DetectionResult {
     };
   }
 
-  const { buffer: small, scale } = downscaleBuffer(src, 420);
+  const { buffer: small } = downscaleBuffer(src, 420);
   const w = small.width;
   const h = small.height;
   const totalPx = w * h;
@@ -511,18 +871,44 @@ export function detectDocumentQuad(src: PixelBuffer): DetectionResult {
     candidates.push(...extractMaskCandidates(dilatedEdges, w, h, minAreaPx * 0.25, maxAreaPx));
   }
 
-  let bestScore = -1;
-  let bestQuad: Quad | null = null;
-
+  // Snap each rough candidate to nearby edges at the working scale, then score it
+  const smallDiag = Math.hypot(w, h);
+  const scored: { quad: Quad; score: number }[] = [];
   for (const cand of candidates) {
-    const score = scoreQuadCandidate(cand, w, h, mag, gx, gy, gray);
-    if (score > bestScore) {
-      bestScore = score;
-      bestQuad = cand;
+    const rawScore = scoreQuadCandidate(cand, w, h, mag, gx, gy, gray);
+    const snapped = refineQuadEdges(small, cand, Math.max(4, smallDiag * 0.016));
+    const snappedScore =
+      snapped === cand ? rawScore : scoreQuadCandidate(snapped, w, h, mag, gx, gy, gray);
+    if (snappedScore >= rawScore && snappedScore > 0) {
+      scored.push({ quad: snapped, score: snappedScore });
+    } else if (rawScore > 0) {
+      scored.push({ quad: cand, score: rawScore });
+    }
+  }
+  scored.sort((p, q) => q.score - p.score);
+
+  let bestScore = scored.length > 0 ? scored[0].score : -1;
+  let bestQuad: Quad | null = scored.length > 0 ? scored[0].quad : null;
+
+  // A sheet encloses its own content (text blocks, frames, photos). When a nearly
+  // as good candidate fully contains the best one, it is the actual page.
+  if (bestQuad) {
+    const inner = bestQuad;
+    const innerArea = quadArea(inner);
+    let outer: { quad: Quad; score: number } | null = null;
+    for (const c of scored) {
+      if (c.quad === inner || c.score < bestScore * 0.85) continue;
+      if (quadArea(c.quad) < innerArea * 1.12) continue;
+      if (!inner.every((p) => pointInConvexQuad(p, c.quad))) continue;
+      if (!outer || quadArea(c.quad) > quadArea(outer.quad)) outer = c;
+    }
+    if (outer) {
+      bestQuad = outer.quad;
+      bestScore = outer.score;
     }
   }
 
-  if (!bestQuad || bestScore < 0.34) {
+  if (!bestQuad || bestScore < MIN_DETECTION_SCORE) {
     return {
       quad: defaultInsetQuad(src.width, src.height),
       detected: false,
@@ -530,28 +916,26 @@ export function detectDocumentQuad(src: PixelBuffer): DetectionResult {
     };
   }
 
-  const invScale = 1 / scale;
-  const scaled: Quad = [
-    {
-      x: Math.max(0, Math.min(src.width - 1, Math.round(bestQuad[0].x * invScale))),
-      y: Math.max(0, Math.min(src.height - 1, Math.round(bestQuad[0].y * invScale))),
-    },
-    {
-      x: Math.max(0, Math.min(src.width - 1, Math.round(bestQuad[1].x * invScale))),
-      y: Math.max(0, Math.min(src.height - 1, Math.round(bestQuad[1].y * invScale))),
-    },
-    {
-      x: Math.max(0, Math.min(src.width - 1, Math.round(bestQuad[2].x * invScale))),
-      y: Math.max(0, Math.min(src.height - 1, Math.round(bestQuad[2].y * invScale))),
-    },
-    {
-      x: Math.max(0, Math.min(src.width - 1, Math.round(bestQuad[3].x * invScale))),
-      y: Math.max(0, Math.min(src.height - 1, Math.round(bestQuad[3].y * invScale))),
-    },
-  ];
+  // Map back to full resolution using the same pixel-centre convention as downscaleBuffer
+  const xRatio = src.width / w;
+  const yRatio = src.height / h;
+  const scaled = bestQuad.map((p) => ({
+    x: Math.max(0, Math.min(src.width - 1, (p.x + 0.5) * xRatio - 0.5)),
+    y: Math.max(0, Math.min(src.height - 1, (p.y + 0.5) * yRatio - 0.5)),
+  }));
+  const rough = orderQuad(scaled);
+
+  const refined =
+    options.refine === false
+      ? rough
+      : refineQuadEdges(
+          src,
+          rough,
+          Math.max(Math.hypot(src.width, src.height) * 0.012, 6 * Math.max(xRatio, yRatio))
+        );
 
   return {
-    quad: orderQuad(scaled),
+    quad: refined,
     detected: true,
     confidence: Math.min(1, Number(bestScore.toFixed(3))),
   };
