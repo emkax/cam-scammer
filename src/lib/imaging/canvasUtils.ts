@@ -149,29 +149,56 @@ export function blobToImageElement(blob: Blob): Promise<HTMLImageElement> {
   });
 }
 
-export async function blobToPixelBuffer(
+/** Size of an image scaled down (never up) so its longest side fits `maxDimension`. */
+export function fitWithin(
+  width: number,
+  height: number,
+  maxDimension?: number
+): { width: number; height: number } {
+  if (!maxDimension || Math.max(width, height) <= maxDimension) {
+    return { width, height };
+  }
+  const scale = maxDimension / Math.max(width, height);
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+  };
+}
+
+export interface DecodedImage {
+  buffer: PixelBuffer;
+  naturalWidth: number;
+  naturalHeight: number;
+}
+
+/** Decodes an image Blob, downscaling with high-quality resampling when needed. */
+export async function decodeImageBlob(
   blob: Blob,
   maxDimension?: number
-): Promise<PixelBuffer> {
+): Promise<DecodedImage> {
   const img = await blobToImageElement(blob);
-  let targetW = img.naturalWidth || img.width;
-  let targetH = img.naturalHeight || img.height;
-
-  if (maxDimension && Math.max(targetW, targetH) > maxDimension) {
-    const scale = maxDimension / Math.max(targetW, targetH);
-    targetW = Math.max(1, Math.round(targetW * scale));
-    targetH = Math.max(1, Math.round(targetH * scale));
-  }
+  const naturalWidth = img.naturalWidth || img.width;
+  const naturalHeight = img.naturalHeight || img.height;
+  const target = fitWithin(naturalWidth, naturalHeight, maxDimension);
 
   const canvas = document.createElement('canvas');
-  canvas.width = targetW;
-  canvas.height = targetH;
+  canvas.width = target.width;
+  canvas.height = target.height;
   const ctx = canvas.getContext('2d');
   if (!ctx) {
     throw new Error('Could not acquire 2D canvas context');
   }
-  ctx.drawImage(img, 0, 0, targetW, targetH);
-  return canvasToBuffer(canvas);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, target.width, target.height);
+  return { buffer: canvasToBuffer(canvas), naturalWidth, naturalHeight };
+}
+
+export async function blobToPixelBuffer(
+  blob: Blob,
+  maxDimension?: number
+): Promise<PixelBuffer> {
+  return (await decodeImageBlob(blob, maxDimension)).buffer;
 }
 
 export async function pixelBufferToBlob(

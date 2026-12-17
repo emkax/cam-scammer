@@ -156,11 +156,13 @@ export function renderSampleDocumentToCanvas(canvas: HTMLCanvasElement): void {
   dctx.fillText('Authorized Signature — Operations Desk', 56, 1094);
 
   // 3. Perspective-warp the flat document onto the tilted desk quad
+  // Pinhole projection of the A4 sheet (focal length 0.8 x image height, page tilted
+  // ~9 degrees), so the sample behaves like a real photo when its shape is recovered.
   const targetQuad: Quad = [
-    { x: 185, y: 155 },
-    { x: 985, y: 115 },
-    { x: 1065, y: 1365 },
-    { x: 120, y: 1410 },
+    { x: 165.9, y: 149 },
+    { x: 986.5, y: 131.5 },
+    { x: 1079.3, y: 1372.8 },
+    { x: 123.3, y: 1391.4 },
   ];
 
   // Drop shadow behind paper

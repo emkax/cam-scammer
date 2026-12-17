@@ -2,14 +2,19 @@ import { describe, expect, it } from 'vitest';
 import { createPixelBuffer } from '../canvasUtils';
 import {
   applyHomography,
+  computeTargetSize,
+  estimateAspectRatio,
   isConvexQuad,
   orderQuad,
   quadArea,
   rotateBuffer90,
+  snapToStandardRatio,
   solveHomography,
   warpPerspective,
 } from '../perspective';
+import { scaleQuad } from '../renderPage';
 import type { Quad } from '../types';
+import { project } from './sceneFixtures';
 
 function setPx(
   buf: ReturnType<typeof createPixelBuffer>,
@@ -173,5 +178,66 @@ describe('perspective geometry & warp', () => {
     expect(r360.height).toBe(2);
     expect(getPx(r360, 0, 0)).toEqual([255, 0, 0]);
     expect(getPx(r360, 2, 1)).toEqual([0, 0, 255]);
+  });
+
+  it('recovers the real proportions of a page photographed at an angle', () => {
+    const W = 1800;
+    const H = 2400;
+    const a4 = 210 / 297;
+    for (const [rx, ry, rz, f] of [
+      [0.5, 0.25, 0.1, 0.75],
+      [-0.35, 0.3, -0.2, 0.95],
+      [0.2, -0.45, 0.05, 1.1],
+    ]) {
+      const quad = project(a4 * 1000, 1000, f * H, rx, ry, rz, 1.6 * f * H, W / 2, H / 2);
+      const est = estimateAspectRatio(quad, W, H);
+      expect(Math.abs(est.ratio / a4 - 1)).toBeLessThan(0.005);
+      expect(est.focalPx).not.toBeNull();
+      expect(Math.abs((est.focalPx ?? 0) / (f * H) - 1)).toBeLessThan(0.01);
+    }
+  });
+
+  it('uses side lengths for a page photographed straight on', () => {
+    const quad: Quad = [
+      { x: 100, y: 100 },
+      { x: 500, y: 100 },
+      { x: 500, y: 700 },
+      { x: 100, y: 700 },
+    ];
+    expect(estimateAspectRatio(quad, 800, 1000).ratio).toBeCloseTo(400 / 600, 5);
+  });
+
+  it('snaps near-standard shapes to the exact paper ratio only when close', () => {
+    expect(snapToStandardRatio(0.712)).toBeCloseTo(210 / 297, 6);
+    expect(snapToStandardRatio(1 / 0.712)).toBeCloseTo(297 / 210, 6);
+    expect(snapToStandardRatio(0.77)).toBeCloseTo(215.9 / 279.4, 6);
+    expect(snapToStandardRatio(0.65)).toBe(0.65);
+  });
+
+  it('sizes the flattened page with the corrected proportions', () => {
+    const W = 1800;
+    const H = 2400;
+    // Strong forward tilt makes the page look much shorter than it is
+    const quad = project(210 * 4, 297 * 4, 0.8 * H, 0.6, 0.1, 0, 1.5 * 0.8 * H, W / 2, H / 2);
+    const size = computeTargetSize(quad, 'auto', 4000, { width: W, height: H });
+    expect(size.width / size.height).toBeCloseTo(210 / 297, 2);
+  });
+
+  it('maps crop corners between resolutions of the same photo', () => {
+    const quad: Quad = [
+      { x: 1, y: 1 },
+      { x: 2398, y: 3 },
+      { x: 2390, y: 1797 },
+      { x: 5, y: 1795 },
+    ];
+    const half = scaleQuad(quad, 2400, 1800, 1200, 900);
+    expect(half[0].x).toBeCloseTo(0.25, 6);
+    expect(half[1].x).toBeCloseTo(1198.75, 6);
+    const back = scaleQuad(half, 1200, 900, 2400, 1800);
+    back.forEach((p, i) => {
+      expect(p.x).toBeCloseTo(quad[i].x, 6);
+      expect(p.y).toBeCloseTo(quad[i].y, 6);
+    });
+    expect(scaleQuad(quad, 2400, 1800, 2400, 1800)).toBe(quad);
   });
 });

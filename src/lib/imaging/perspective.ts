@@ -175,10 +175,114 @@ export function applyHomography(
   };
 }
 
+export interface AspectEstimate {
+  /** Estimated real-world width / height of the photographed rectangle */
+  ratio: number;
+  /** Recovered focal length in pixels, or null when the view was too flat to tell */
+  focalPx: number | null;
+}
+
+/**
+ * Recovers the true width/height ratio of a rectangle from its perspective image
+ * (Zhang & He, "Whiteboard scanning and image enhancement", 2007). Assumes square
+ * pixels and a principal point at the image centre, which holds for phone and
+ * webcam photos. When the focal length cannot be recovered (nearly flat views or
+ * tilt around a single axis) a typical phone-camera focal length is assumed.
+ */
+export function estimateAspectRatio(
+  quad: Quad,
+  imageWidth: number,
+  imageHeight: number
+): AspectEstimate {
+  const [tl, tr, br, bl] = quad;
+  const u0 = (imageWidth - 1) * 0.5;
+  const v0 = (imageHeight - 1) * 0.5;
+  const L = Math.max(imageWidth, imageHeight);
+  // Normalise coordinates by L for numerical stability
+  const m1 = [(tl.x - u0) / L, (tl.y - v0) / L, 1];
+  const m2 = [(tr.x - u0) / L, (tr.y - v0) / L, 1];
+  const m3 = [(bl.x - u0) / L, (bl.y - v0) / L, 1];
+  const m4 = [(br.x - u0) / L, (br.y - v0) / L, 1];
+
+  const cross = (a: number[], b: number[]) => [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+  const dot = (a: number[], b: number[]) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+  const m14 = cross(m1, m4);
+  const d2 = dot(cross(m2, m4), m3);
+  const d3 = dot(cross(m3, m4), m2);
+
+  const sideFallback = () => {
+    const w = (dist(tl, tr) + dist(bl, br)) * 0.5;
+    const h = (dist(tl, bl) + dist(tr, br)) * 0.5;
+    return { ratio: w / Math.max(1e-6, h), focalPx: null };
+  };
+  if (Math.abs(d2) < 1e-12 || Math.abs(d3) < 1e-12) return sideFallback();
+
+  const k2 = dot(m14, m3) / d2;
+  const k3 = dot(m14, m2) / d3;
+  const n2 = [k2 * m2[0] - m1[0], k2 * m2[1] - m1[1], k2 * m2[2] - m1[2]];
+  const n3 = [k3 * m3[0] - m1[0], k3 * m3[1] - m1[1], k3 * m3[2] - m1[2]];
+
+  // Focal length is only observable when both vanishing points are finite
+  let f: number | null = null;
+  const zz = n2[2] * n3[2];
+  const n2xy = Math.hypot(n2[0], n2[1]);
+  const n3xy = Math.hypot(n3[0], n3[1]);
+  const persp2 = Math.abs(n2[2]) / Math.max(1e-9, n2xy);
+  const persp3 = Math.abs(n3[2]) / Math.max(1e-9, n3xy);
+  if (persp2 > 0.06 && persp3 > 0.06 && Math.abs(zz) > 1e-12) {
+    const f2 = -(n2[0] * n3[0] + n2[1] * n3[1]) / zz;
+    if (f2 > 0) {
+      const fc = Math.sqrt(f2);
+      // Plausible camera range: ~110 degree to ~20 degree field of view
+      if (fc > 0.35 && fc < 3) f = fc;
+    }
+  }
+  // Typical phone main camera / webcam: ~0.8x the long image side
+  const fUse = f ?? 0.82;
+  const num = (n2[0] * n2[0] + n2[1] * n2[1]) / (fUse * fUse) + n2[2] * n2[2];
+  const den = (n3[0] * n3[0] + n3[1] * n3[1]) / (fUse * fUse) + n3[2] * n3[2];
+  if (!(num > 0) || !(den > 0)) return sideFallback();
+  const ratio = Math.sqrt(num / den);
+  if (!Number.isFinite(ratio) || ratio <= 0) return sideFallback();
+  // Guard against images whose optical centre is far from the frame centre (e.g. pre-cropped photos)
+  const side = sideFallback().ratio;
+  if (Math.abs(Math.log(ratio / side)) > Math.log(1.6)) return sideFallback();
+  return { ratio, focalPx: f === null ? null : f * L };
+}
+
+/** Standard sheet shapes (width / height, portrait) used to tidy up auto estimates. */
+const STANDARD_SHEET_RATIOS = [
+  PAPER_DIMENSIONS_MM.a4.widthMm / PAPER_DIMENSIONS_MM.a4.heightMm, // A-series (A3/A4/A5)
+  PAPER_DIMENSIONS_MM.letter.widthMm / PAPER_DIMENSIONS_MM.letter.heightMm,
+  PAPER_DIMENSIONS_MM.legal.widthMm / PAPER_DIMENSIONS_MM.legal.heightMm,
+];
+
+/** Snaps an estimated ratio onto a standard paper shape when it is within `tolerance`. */
+export function snapToStandardRatio(ratio: number, tolerance = 0.02): number {
+  let best = ratio;
+  let bestErr = tolerance;
+  for (const r of STANDARD_SHEET_RATIOS) {
+    for (const cand of [r, 1 / r]) {
+      const err = Math.abs(ratio / cand - 1);
+      if (err < bestErr) {
+        bestErr = err;
+        best = cand;
+      }
+    }
+  }
+  return best;
+}
+
 export function computeTargetSize(
   quad: Quad,
   aspect: CropAspect = 'auto',
-  maxDimension = 2480
+  maxDimension = 2480,
+  imageSize?: { width: number; height: number }
 ): { width: number; height: number } {
   const [tl, tr, br, bl] = quad;
   const topW = dist(tl, tr);
@@ -189,22 +293,31 @@ export function computeTargetSize(
   const avgW = Math.max(16, (topW + bottomW) * 0.5);
   const avgH = Math.max(16, (leftH + rightH) * 0.5);
 
-  let ratio = avgW / avgH;
-
-  if (aspect !== 'auto') {
-    const dim = PAPER_DIMENSIONS_MM[aspect];
-    const paperPortraitRatio = dim.widthMm / dim.heightMm;
-    const isQuadLandscape = avgW > avgH * 1.05;
-    ratio = isQuadLandscape ? 1 / paperPortraitRatio : paperPortraitRatio;
-  }
+  // True shape of the sheet, corrected for perspective foreshortening when possible
+  const trueRatio = imageSize
+    ? estimateAspectRatio(quad, imageSize.width, imageSize.height).ratio
+    : avgW / avgH;
 
   let outW: number;
   let outH: number;
 
   if (aspect === 'auto') {
-    outW = Math.round(Math.max(topW, bottomW));
-    outH = Math.round(Math.max(leftH, rightH));
+    if (imageSize) {
+      const ratio = snapToStandardRatio(trueRatio);
+      // Keep at least as many pixels as the largest observed side
+      outH = Math.max(Math.max(leftH, rightH), Math.max(topW, bottomW) / ratio);
+      outW = outH * ratio;
+      outW = Math.round(outW);
+      outH = Math.round(outH);
+    } else {
+      outW = Math.round(Math.max(topW, bottomW));
+      outH = Math.round(Math.max(leftH, rightH));
+    }
   } else {
+    const dim = PAPER_DIMENSIONS_MM[aspect];
+    const paperPortraitRatio = dim.widthMm / dim.heightMm;
+    const isQuadLandscape = trueRatio > 1.05;
+    const ratio = isQuadLandscape ? 1 / paperPortraitRatio : paperPortraitRatio;
     const baseArea = avgW * avgH;
     outH = Math.round(Math.sqrt(baseArea / ratio));
     outW = Math.round(outH * ratio);
@@ -226,6 +339,11 @@ export function computeTargetSize(
 /**
  * Warps the region inside `quad` into a straight rectangular PixelBuffer
  * using inverse homography (dst -> src) and bilinear interpolation.
+ *
+ * The quad corners are treated as the outer edges of the sheet, so they map to
+ * the outer edges of the output rather than to the centres of its corner pixels.
+ * When the output is noticeably smaller than the source region, each output
+ * pixel averages a k x k grid of samples so fine print does not alias.
  */
 export function warpPerspective(
   src: PixelBuffer,
@@ -235,22 +353,28 @@ export function warpPerspective(
   const ordered = orderQuad(quad);
   const aspect = options?.aspect ?? 'auto';
   const maxDimension = options?.maxDimension ?? 2480;
-  const { width: dstW, height: dstH } = computeTargetSize(
-    ordered,
-    aspect,
-    maxDimension
-  );
+  const { width: dstW, height: dstH } = computeTargetSize(ordered, aspect, maxDimension, {
+    width: src.width,
+    height: src.height,
+  });
 
   const dstQuad: Quad = [
-    { x: 0, y: 0 },
-    { x: dstW - 1, y: 0 },
-    { x: dstW - 1, y: dstH - 1 },
-    { x: 0, y: dstH - 1 },
+    { x: -0.5, y: -0.5 },
+    { x: dstW - 0.5, y: -0.5 },
+    { x: dstW - 0.5, y: dstH - 0.5 },
+    { x: -0.5, y: dstH - 0.5 },
   ];
 
   // Inverse homography: destination pixel -> source pixel
   const H = solveHomography(dstQuad, ordered);
   const dst = createPixelBuffer(dstW, dstH);
+
+  const [tl, tr, br, bl] = ordered;
+  const shrink = Math.max(
+    Math.max(dist(tl, tr), dist(bl, br)) / dstW,
+    Math.max(dist(tl, bl), dist(tr, br)) / dstH
+  );
+  const ss = shrink >= 1.35 ? Math.min(3, Math.ceil(shrink)) : 1;
 
   const srcData = src.data;
   const dstData = dst.data;
@@ -263,67 +387,57 @@ export function warpPerspective(
   const h3 = H[3], h4 = H[4], h5 = H[5];
   const h6 = H[6], h7 = H[7], h8 = H[8];
 
+  const acc = new Float64Array(3);
+  const sampleInto = (sx: number, sy: number) => {
+    if (sx < -0.5 || sx > maxX + 0.5 || sy < -0.5 || sy > maxY + 0.5) {
+      acc[0] += 255;
+      acc[1] += 255;
+      acc[2] += 255;
+      return;
+    }
+    const cx = sx < 0 ? 0 : sx > maxX ? maxX : sx;
+    const cy = sy < 0 ? 0 : sy > maxY ? maxY : sy;
+    const x0 = Math.floor(cx);
+    const y0 = Math.floor(cy);
+    const x1 = x0 < maxX ? x0 + 1 : maxX;
+    const y1 = y0 < maxY ? y0 + 1 : maxY;
+    const fx = cx - x0;
+    const fy = cy - y0;
+    const w00 = (1 - fx) * (1 - fy);
+    const w10 = fx * (1 - fy);
+    const w01 = (1 - fx) * fy;
+    const w11 = fx * fy;
+    const i00 = (y0 * srcW + x0) * 4;
+    const i10 = (y0 * srcW + x1) * 4;
+    const i01 = (y1 * srcW + x0) * 4;
+    const i11 = (y1 * srcW + x1) * 4;
+    acc[0] += srcData[i00] * w00 + srcData[i10] * w10 + srcData[i01] * w01 + srcData[i11] * w11;
+    acc[1] +=
+      srcData[i00 + 1] * w00 + srcData[i10 + 1] * w10 + srcData[i01 + 1] * w01 + srcData[i11 + 1] * w11;
+    acc[2] +=
+      srcData[i00 + 2] * w00 + srcData[i10 + 2] * w10 + srcData[i01 + 2] * w01 + srcData[i11 + 2] * w11;
+  };
+
+  const invN = 1 / (ss * ss);
   for (let v = 0; v < dstH; v++) {
-    let numX = h1 * v + h2;
-    let numY = h4 * v + h5;
-    let den = h7 * v + h8;
-
     for (let u = 0; u < dstW; u++) {
-      const invW = Math.abs(den) < 1e-12 ? 1 : 1 / den;
-      const sx = numX * invW;
-      const sy = numY * invW;
-      const di = (v * dstW + u) * 4;
-
-      if (sx < -0.5 || sx > maxX + 0.5 || sy < -0.5 || sy > maxY + 0.5) {
-        dstData[di] = 255;
-        dstData[di + 1] = 255;
-        dstData[di + 2] = 255;
-        dstData[di + 3] = 255;
-      } else {
-        const cx = sx < 0 ? 0 : sx > maxX ? maxX : sx;
-        const cy = sy < 0 ? 0 : sy > maxY ? maxY : sy;
-
-        const x0 = Math.floor(cx);
-        const y0 = Math.floor(cy);
-        const x1 = x0 < maxX ? x0 + 1 : maxX;
-        const y1 = y0 < maxY ? y0 + 1 : maxY;
-
-        const fx = cx - x0;
-        const fy = cy - y0;
-        const invFx = 1 - fx;
-        const invFy = 1 - fy;
-
-        const w00 = invFx * invFy;
-        const w10 = fx * invFy;
-        const w01 = invFx * fy;
-        const w11 = fx * fy;
-
-        const i00 = (y0 * srcW + x0) * 4;
-        const i10 = (y0 * srcW + x1) * 4;
-        const i01 = (y1 * srcW + x0) * 4;
-        const i11 = (y1 * srcW + x1) * 4;
-
-        dstData[di] =
-          srcData[i00] * w00 +
-          srcData[i10] * w10 +
-          srcData[i01] * w01 +
-          srcData[i11] * w11;
-        dstData[di + 1] =
-          srcData[i00 + 1] * w00 +
-          srcData[i10 + 1] * w10 +
-          srcData[i01 + 1] * w01 +
-          srcData[i11 + 1] * w11;
-        dstData[di + 2] =
-          srcData[i00 + 2] * w00 +
-          srcData[i10 + 2] * w10 +
-          srcData[i01 + 2] * w01 +
-          srcData[i11 + 2] * w11;
-        dstData[di + 3] = 255;
+      acc[0] = 0;
+      acc[1] = 0;
+      acc[2] = 0;
+      for (let j = 0; j < ss; j++) {
+        const vv = ss === 1 ? v : v - 0.5 + (j + 0.5) / ss;
+        for (let i = 0; i < ss; i++) {
+          const uu = ss === 1 ? u : u - 0.5 + (i + 0.5) / ss;
+          const den = h6 * uu + h7 * vv + h8;
+          const invW = Math.abs(den) < 1e-12 ? 1 : 1 / den;
+          sampleInto((h0 * uu + h1 * vv + h2) * invW, (h3 * uu + h4 * vv + h5) * invW);
+        }
       }
-
-      numX += h0;
-      numY += h3;
-      den += h6;
+      const di = (v * dstW + u) * 4;
+      dstData[di] = acc[0] * invN;
+      dstData[di + 1] = acc[1] * invN;
+      dstData[di + 2] = acc[2] * invN;
+      dstData[di + 3] = 255;
     }
   }
 
